@@ -311,12 +311,12 @@ case "$up" in *rule=press*) url=1 ;; *) url=0 ;; esac
 if [ "$ub" = 0 ] && [ "$ua" = 1 ] && [ "$url" = 1 ] && [ "${ums:-0}" -ge 300 ]; then
   ok "step --settle auto waits for a page 200 ms after a mouseup step ($(echo "$up" | grep settle_ms))"
 else bad "step --settle auto returned before the page after a mouseup step: $(echo "$up" | tr '\n' ' ')"; fi
-# Medians against the old fixed wait, by kind of input: a click on the button (press rule), a key and typed
-# text it answers at once (fast rule), and a move nothing answers (fast rule, floor).
+# Medians against the old fixed wait, by kind of input: a click on the button (press rule), a navigation
+# key and typed text it answers at once (fast rule), and a move nothing answers (fast rule, floor).
 x bash -c 'export DISPLAY=:1; setsid python3 -IS /tmp/ui.py 120 >/dev/null 2>&1 < /dev/null & sleep 1'
 pair() { echo "auto $(med step --settle auto --jpeg 60 --scale 50 -- "$@") ms, 300 $(med step --settle 300 --jpeg 60 --scale 50 -- "$@") ms"; }
 m_click="$(pair mousemove 860 550 click --delay 0 1)"
-m_key="$(pair key a)"
+m_key="$(pair key Down)"
 m_type="$(pair type --delay 12 -- ab)"
 x pkill -f /tmp/ui.py >/dev/null 2>&1; sleep 0.5
 m_idle="$(pair mousemove_relative 1 0)"

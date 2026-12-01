@@ -5,9 +5,9 @@
 #        step [flags]        no input, just the screenshot
 # --settle MS sleeps that long after the input (default 150). --settle auto runs the input through the
 # room's `settle`, which baselines the screen before the input and waits by the kind of input: moves,
-# scrolls, typing and plain keys (settle's allowlist) 50 ms after the screen's answer stops changing, or
-# 300 ms with no change; anything else, clicks and Return included, never less than 300 ms, the old fixed
-# wait, since its answer can come late. At most 1 s. No input, no wait.
+# scrolls, typing and navigation keys (settle's allowlist) 50 ms after the screen's answer stops
+# changing, or 300 ms with no change; anything else, clicks, Return and single-key shortcuts included,
+# never less than 300 ms, the old fixed wait, since its answer can come late. At most 1 s. No input, no wait.
 # With auto, one line on stderr says how it waited (path, settle_ms, damage_events, first_burst_ms,
 # last_burst_ms, rule, result). stdout stays the image only.
 # Prints the screenshot base64 on stdout, as shot --b64 does. The screenshot flags are shot's.

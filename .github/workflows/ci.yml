@@ -66,6 +66,7 @@ jobs:
         run: |
           bash -n desktop/desktop-up desktop/bootstrap tee/rootfs/box-init tee/rootfs/build-desktop-rootfs.sh
           python desktop/test_startup.py
+          python desktop/test_settle_rules.py
       - name: Browser verifier
         run: node tee/web/test-snp-verify.mjs
       - name: Combined runner acceptance and cleanup

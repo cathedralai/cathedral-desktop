@@ -8,12 +8,13 @@
 #   3. Wait by the kind of input (the rule). fast is an allowlist; everything else is press.
 #      fast   only when every xdotool command in the chain is a pointer move (mousemove,
 #             mousemove_relative), a scroll (click, mousedown or mouseup of button 4 to 7), typed text with
-#             no newline, or keys that are each a single printable character or one of BackSpace, Tab,
-#             ISO_Left_Tab, Escape, the arrows, Home, End, Page_Up, Page_Down, with no modifier but shift. Once the screen has changed after the baseline, return when it has been quiet for
+#             no newline, or navigation keys (BackSpace, Tab, ISO_Left_Tab, Escape, the arrows, Home, End,
+#             Page_Up, Page_Down) with no modifier but shift. Once the screen has changed after the baseline, return when it has been quiet for
 #             --quiet; with no change at all, wait the --floor.
 #      press  everything else: buttons 1 to 3 (mouseup alone too: links and GTK buttons fire on release),
-#             Return or KP_Enter anywhere, space, Delete, function keys, other modifiers (ctrl+r, alt+Left),
-#             and anything this does not recognise. These can start work that answers late (a link
+#             Return or KP_Enter anywhere, a single character as a key (through an agent it is a shortcut,
+#             like a web app's "#" to delete), space, Delete, function keys, other modifiers (ctrl+r,
+#             alt+Left), and anything this does not recognise. desktop/settle-rules.json lists cases. These can start work that answers late (a link
 #             paints its page after the network, often after an instant :active repaint), so never
 #             return before --floor: at max(input end + floor, last change + quiet).
 #      Both never longer than --max. The fixed 300 ms wait they replace is the floor, so a press never
@@ -73,7 +74,7 @@ def parse(argv):
 FAST_KEYS = {"BackSpace", "Tab", "ISO_Left_Tab", "Escape", "Left", "Right", "Up", "Down", "Home",
              "End", "Page_Up", "Page_Down", "shift", "Shift", "Shift_L", "Shift_R"}
 SHIFT = {"shift", "Shift", "Shift_L", "Shift_R"}
-TAKES_VALUE = {"--repeat", "--delay", "--window", "--screen", "--repeat-delay", "--terminator"}
+TAKES_VALUE = {"--repeat", "--delay", "--window", "--screen", "--repeat-delay", "--terminator", "--args"}
 WORDS = {"click", "mousedown", "mouseup", "mousemove", "mousemove_relative", "key", "keydown", "keyup", "type"}
 
 
@@ -81,7 +82,7 @@ def fast_key(k):
     *mods, key = k.split("+")
     if any(m not in SHIFT for m in mods) or not key:
         return False
-    return key in FAST_KEYS or (len(key) == 1 and key.isprintable() and key != " ")
+    return key in FAST_KEYS
 
 
 def rule_for(cmd):
@@ -120,9 +121,9 @@ def rule_for(cmd):
                 return "press"
             i += 1
         elif t == "type":  # takes every argument after it as text
-            i = options(i)
-            if i is None:
-                return "press"
+            j, i = i, options(i)
+            if i is None or any(o in ("--args", "--terminator") for o in a[j:i]):
+                return "press"  # the text ends early and more commands may follow: not read here
             text = a[i + 1:] if i < len(a) and a[i] == "--" else a[i:]
             return "press" if any("\n" in v or "\r" in v for v in text) else "fast"
         elif t in ("key", "keydown", "keyup"):
