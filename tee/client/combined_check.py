@@ -69,9 +69,14 @@ class Launched:
         self.proc = subprocess.Popen(cmd, shell=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT, text=True, errors="replace",
                                      start_new_session=True)
-        self.lines: queue.Queue[str | None] = queue.Queue()
-        self.console: list[str] = []
-        threading.Thread(target=self._pump, daemon=True).start()
+        try:
+            self.lines: queue.Queue[str | None] = queue.Queue()
+            self.console: list[str] = []
+            threading.Thread(target=self._pump, daemon=True).start()
+        except BaseException:
+            # Nothing outside holds this box yet, so nothing else could halt it.
+            self.halt()
+            raise
 
     def _pump(self):
         for line in self.proc.stdout:
@@ -387,8 +392,9 @@ def load_fingerprints(a) -> list[str]:
 
 # Set while a box is launched and assigned. A signal handled in that window (after Popen, before
 # `box = ...`) would leave box None, so the finally could not halt the guest. While set, the handler
-# only records the signal; it is raised as soon as the box is held. A signal mask is not used because
-# the hypervisor child would inherit it and ignore halt()'s SIGTERM.
+# only records the signal; it is raised as soon as the box is held. A signal mask is not used: the box's
+# shell and hypervisor would inherit it and ignore TERM, HUP and INT from anyone else (an operator's kill,
+# a timeout) for their whole life. halt() itself sends SIGKILL, which no mask blocks.
 _deferred: list[int] | None = None
 
 
