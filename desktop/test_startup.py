@@ -175,7 +175,18 @@ class StartupTest(unittest.TestCase):
         # `setsid "$@" &` forks first and the child calls setsid() a moment later, so the check waits
         # up to 2 s for the child to lead its own group instead of reading it once (it raced in CI).
         script = launch + '''\nlaunch sleep 60
-exec "$1" -c 'import os,signal,sys,time; p=int(sys.argv[1]); any(os.getpgid(p)==p or time.sleep(0.01) for _ in range(200)); assert os.getpgid(p)==p; assert os.waitpid(p,os.WNOHANG)==(0,0); os.killpg(p,signal.SIGTERM); os.waitpid(p,0)' "${CHILDREN[0]}"
+exec "$1" -c '
+import os, signal, sys, time
+p = int(sys.argv[1])
+for _ in range(200):
+    if os.getpgid(p) == p:
+        break
+    time.sleep(0.01)
+assert os.getpgid(p) == p, ("pgid", p, os.getpgid(p))
+assert os.waitpid(p, os.WNOHANG) == (0, 0), "child exited early"
+os.killpg(p, signal.SIGTERM)
+os.waitpid(p, 0)
+' "${CHILDREN[0]}"
 '''
         subprocess.run(["bash", "-c", script, "test", sys.executable], check=True, timeout=5)
 
