@@ -134,6 +134,27 @@ class DeadlineTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SignalCleanupTests(unittest.TestCase):
+    def test_a_signal_while_a_box_is_assigned_waits_until_it_is_held(self):
+        """A signal inside Launched() used to leave box None, so the finally never halted it."""
+        saved = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
+        try:
+            runner._exit_on_signals()
+            box = None
+            with self.assertRaises(SystemExit) as raised:
+                with runner._signals_deferred():
+                    runner.os.kill(runner.os.getpid(), signal.SIGTERM)
+                    time.sleep(0.05)  # the handler has run by now, and only recorded the signal
+                    box = "held"
+            self.assertEqual(raised.exception.code, 128 + signal.SIGTERM)
+            self.assertEqual(box, "held")
+            self.assertIsNone(runner._deferred)
+            with self.assertRaises(SystemExit):  # outside the window a signal still exits at once
+                runner.os.kill(runner.os.getpid(), signal.SIGHUP)
+                time.sleep(0.05)
+        finally:
+            for s, h in saved.items():
+                signal.signal(s, h)
+
     def test_sigterm_and_sighup_halt_the_launched_box(self):
         import subprocess
         import sys

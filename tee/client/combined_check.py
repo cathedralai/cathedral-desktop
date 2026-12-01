@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -246,7 +247,8 @@ def check_box(name: str, a, verify: Verify, binary: bytes, tampered: bool, launc
     try:
         host = box_host
         if launch:
-            box = Launched(launch.format(i=index, tls_port=tls_port, stream_port=stream_port))
+            with _signals_deferred():
+                box = Launched(launch.format(i=index, tls_port=tls_port, stream_port=stream_port))
             deadline = box.t0 + a.boot_timeout
             box.wait_for("LISTEN", deadline)
             if a.wait_desktop:
@@ -383,15 +385,37 @@ def load_fingerprints(a) -> list[str]:
     return fps
 
 
+# Set while a box is launched and assigned. A signal handled in that window (after Popen, before
+# `box = ...`) would leave box None, so the finally could not halt the guest. While set, the handler
+# only records the signal; it is raised as soon as the box is held. A signal mask is not used because
+# the hypervisor child would inherit it and ignore halt()'s SIGTERM.
+_deferred: list[int] | None = None
+
+
+@contextlib.contextmanager
+def _signals_deferred():
+    global _deferred
+    _deferred = []
+    try:
+        yield
+    finally:
+        pending, _deferred = _deferred, None
+        if pending:
+            raise SystemExit(128 + pending[0])
+
+
 def _exit_on_signals() -> None:
-    """SIGTERM and SIGHUP raise SystemExit, so the finally that halts a launched box still runs.
+    """SIGTERM, SIGHUP and SIGINT raise SystemExit, so the finally that halts a launched box still runs.
 
     Each box runs in its own session (start_new_session), so it gets no terminal SIGHUP; the default
     handlers would kill this runner without cleanup and leave the guest holding memory (AB#364).
     """
     def stop(signum, _frame):
+        if _deferred is not None:
+            _deferred.append(signum)
+            return
         raise SystemExit(128 + signum)
-    for signum in (signal.SIGTERM, signal.SIGHUP):
+    for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(signum, stop)
 
 
