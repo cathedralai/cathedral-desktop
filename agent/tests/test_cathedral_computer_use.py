@@ -66,6 +66,22 @@ class FakeRoom:
         return True
 
 
+def no_real_subprocess(cmd, *_a, **_kw):
+    raise AssertionError(f"a test reached a real subprocess (it would run the real ctcli): {cmd}")
+
+
+_guard = patch("subprocess.run", side_effect=no_real_subprocess)
+
+
+def setUpModule():
+    """No test may run the real ctcli: it would act with whatever login this machine has."""
+    _guard.start()
+
+
+def tearDownModule():
+    _guard.stop()
+
+
 class AgentLoopStatusTests(unittest.TestCase):
     def setUp(self):
         fake_anthropic = types.ModuleType("anthropic")
@@ -255,6 +271,9 @@ class AgentLoopStatusTests(unittest.TestCase):
 
         class StepFails(agent.Room):
             desktop, image = FakeRoom.desktop, FakeRoom.image  # shots in the format and size asked for
+
+            def load_evidence(self, path):
+                return False
 
             def exec(self, argv, timeout=40):
                 argv = [str(a) for a in argv]
@@ -493,6 +512,12 @@ class ExecRequestLogTests(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--evidence") + 1], "/tmp/ev.json")
             self.assertLess(cmd.index("--evidence"), cmd.index("--"))
         self.assertEqual(len(calls), 3)  # one download, then two execs without downloading again
+
+    def test_no_ctcli_is_a_failed_load_not_a_crash(self):
+        room = self.agent.Room("test-room")
+        with patch.object(self.agent.subprocess, "run", side_effect=FileNotFoundError("ctcli")), patch("sys.stderr"):
+            self.assertFalse(room.load_evidence("/tmp/ev.json"))
+        self.assertIsNone(room.evidence)
 
     def test_a_125_reloads_the_evidence_and_a_failed_load_drops_it(self):
         room = self.agent.Room("test-room")

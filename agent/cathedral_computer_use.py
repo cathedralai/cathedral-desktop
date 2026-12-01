@@ -94,8 +94,11 @@ class Room:
         That download is about 2.1 s of every sealed exec (measured 1 Dec 2026: `true` 3.9 s without, 1.8 s with).
         ctcli still runs every check on the file, and the command is sealed to the key the file proves, so a room
         made again cannot read it: that exec fails closed (exit 125) and exec() reloads the file for the next one."""
-        p = subprocess.run(["ctcli", "sandbox", "evidence", self.id, "-o", str(path), "--force"],
-                           capture_output=True, text=True)
+        try:
+            p = subprocess.run(["ctcli", "sandbox", "evidence", self.id, "-o", str(path), "--force"],
+                               capture_output=True, text=True)
+        except OSError as e:  # no ctcli here: the first exec reports that
+            p = subprocess.CompletedProcess([], 1, "", str(e))
         self.evidence = str(path) if p.returncode == 0 else None
         if p.returncode != 0:
             print(f"could not keep the room's evidence ({p.stderr.strip()[-200:]}); each exec downloads it",
