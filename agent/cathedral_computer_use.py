@@ -62,11 +62,12 @@ UNKNOWN_INPUT = "the last action may or may not have happened; check the screen 
 
 
 class InputMayHaveHappened(Exception):
-    """A step failed after its input may have been sent. b64 is a fresh screenshot taken after it."""
+    """A step failed after its input may have been sent. b64 is a fresh screenshot taken after it, or
+    None with shot_error when that screenshot failed too."""
 
-    def __init__(self, b64: str, cause: Exception):
+    def __init__(self, b64: str | None, cause: Exception, shot_error: Exception | None = None):
         super().__init__(f"{UNKNOWN_INPUT} ({cause})")
-        self.b64 = b64
+        self.b64, self.shot_error = b64, shot_error
 
 
 class Room:
@@ -117,7 +118,11 @@ class Room:
             if e.rc == 2:
                 raise
             time.sleep(0.3)
-            raise InputMayHaveHappened(self.screenshot(), e) from e
+            try:
+                b64 = self.screenshot()
+            except Exception as shot_error:
+                raise InputMayHaveHappened(None, e, shot_error) from e
+            raise InputMayHaveHappened(b64, e) from e
 
 
 def to_desktop(room, v) -> int:
@@ -390,8 +395,14 @@ def main() -> int:
                     write_log()
                 except InputMayHaveHappened as e:  # show the model the screen, stop the batch
                     failed = True
-                    results.append({**base, "content": [{"type": "text", "text": UNKNOWN_INPUT},
-                                                        image_block(keep(e.b64), media_type)]})
+                    try:
+                        if e.b64 is None:
+                            raise e.shot_error
+                        content = [{"type": "text", "text": UNKNOWN_INPUT}, image_block(keep(e.b64), media_type)]
+                    except Exception as shot_error:  # never a bare error: the warning goes with it
+                        content = [{"type": "text", "text": f"{UNKNOWN_INPUT}. The screenshot after it failed too: "
+                                                            f"{type(shot_error).__name__}: {shot_error}"[:500]}]
+                    results.append({**base, "content": content})
                     print(f"[turn {turn}] {tu.name} {json.dumps(inp)}: {e}", file=sys.stderr)
                     write_log()
                 except Exception as e:  # report to the model, stop the batch

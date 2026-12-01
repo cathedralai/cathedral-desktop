@@ -197,7 +197,7 @@ class AgentLoopStatusTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual([e["request_id"] for e in log["execs"]], ["shot-0", "action-1", "shot-2"])
 
-    def failing_step_turn(self, rc):
+    def failing_step_turn(self, rc, shot_fails_after=False):
         """A turn whose click step exits rc, through the real Room.step; returns the tool result the model
         gets next, the execs in order, and the sleeps the agent took."""
         agent = self.agent
@@ -213,6 +213,9 @@ class AgentLoopStatusTests(unittest.TestCase):
                 self.receipts.append({"request_id": f"r-{len(self.receipts)}", "argv": argv, "rc": rc if failed else 0})
                 if failed:
                     raise agent.ExecError(rc, "step: failed")
+                if shot_fails_after and "step" in [e["argv"][0] for e in self.receipts]:
+                    self.receipts[-1]["rc"] = 1
+                    raise agent.ExecError(1, "shot: capture failed")
                 shots.append(self.image())
                 return shots[-1] + "\n"
 
@@ -254,6 +257,16 @@ class AgentLoopStatusTests(unittest.TestCase):
 
     def test_step_exit_4_shows_a_fresh_screenshot(self):
         self.assert_fresh_screenshot(4)
+
+    def test_a_failed_fresh_screenshot_still_carries_the_warning(self):
+        result, execs, sleeps, _ = self.failing_step_turn(4, shot_fails_after=True)
+        self.assertEqual([c["type"] for c in result["content"]], ["text"])
+        text = result["content"][0]["text"]
+        self.assertTrue(text.startswith(self.agent.UNKNOWN_INPUT), text)
+        self.assertIn("shot: capture failed", text)
+        self.assertEqual(execs, ["shot", "step", "shot"])  # the input is still not repeated
+        self.assertEqual(sleeps, [0.3])
+        self.assertEqual(self.shots_written(), ["step-000.jpg"])
 
     def test_step_usage_error_is_a_plain_error_with_no_screenshot(self):
         result, execs, sleeps, _ = self.failing_step_turn(2)
