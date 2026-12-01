@@ -15,7 +15,7 @@ to the viewer is not signed either.
 product path is AB#421 (preview URL with TLS in the guest) and AB#425 (streams through the edge).
 Until one of those ships with published evidence, describe this as a demo you run yourself.
 
-What it is: TigerVNC as the display + openbox + picom + tint2 in the Cathedral look (Inter, JetBrains Mono, one coral
+What it is: TigerVNC as the display + openbox + tint2 (picom shadows opt in with `--compositor picom`) in the Cathedral look (Inter, JetBrains Mono, one coral
 accent), Chromium, xfce4-terminal, xdotool and scrot inside a stock sealed room (AMD SEV-SNP host,
 gVisor room). Xtigervnc is the X display and the VNC server in one, on localhost only (x11vnc over Xvfb
 remains as `desktop-up --server x11vnc`); a branded noVNC page sits in front of it;
