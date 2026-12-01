@@ -138,12 +138,14 @@ class SignalCleanupTests(unittest.TestCase):
         import subprocess
         import sys
         here = Path(__file__).resolve().parent
+        # The pid is printed inside the try: the test signals as soon as it reads the pid, and a signal
+        # that landed between the print and the try skipped the halt (box survived signal 15 in CI).
         script = (
             "import time, combined_check as r\n"
             "r._exit_on_signals()\n"
             "b = r.Launched('exec sleep 300')\n"
-            "print(b.proc.pid, flush=True)\n"
             "try:\n"
+            "    print(b.proc.pid, flush=True)\n"
             "    time.sleep(60)\n"
             "finally:\n"
             "    b.halt()\n"
