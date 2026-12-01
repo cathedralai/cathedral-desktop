@@ -49,7 +49,8 @@ uv venv .venv && uv pip install --python .venv/bin/python anthropic
 ```
 
 Each step is one exec by default: the last input of a turn runs through the room's `step`, which
-returns the screenshot in the same exec (`--settle-ms`, default 300, is the wait before it).
+returns the screenshot in the same exec. `--settle auto` (the default) waits until the screen has been
+quiet for 50 ms, at most 1 s; `--settle MS` (or the old `--settle-ms MS`) is a fixed wait instead.
 `--no-one-call-steps` sends the input and the screenshot as two execs, for an image without `step`.
 
 Screenshots and `receipts.json` land in `runs/<timestamp>/`. The log records exec request IDs, not

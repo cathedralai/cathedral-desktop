@@ -10,7 +10,7 @@ not exec, and leaves none. Nothing from the room reaches the model except the sc
 Usage:
   cathedral_computer_use.py --sandbox ID --task "Open a terminal and run uname -a" [--max-turns 40]
                             [--launch "browser https://cathedral.computer"] [--out runs]
-                            [--no-one-call-steps] [--settle-ms 300]
+                            [--no-one-call-steps] [--settle auto|MS]
 Env:
   ANTHROPIC_API_KEY  Claude API key read by the Anthropic Python SDK
   CTCLI_CONFIG       optional ctcli login file for the room
@@ -52,7 +52,7 @@ class Room:
     def __init__(self, sandbox_id: str):
         self.id = sandbox_id
         self.receipts: list[dict] = []
-        self.settle_ms = 300
+        self.settle = "auto"  # `step --settle`: auto (wait for a quiet screen) or milliseconds
 
     def exec(self, argv: list, timeout: int = 40) -> str:
         cmd = ["ctcli", "sandbox", "exec", self.id, "--timeout", str(timeout), "--"] + [str(a) for a in argv]
@@ -75,7 +75,16 @@ class Room:
     def step(self, *args) -> str:
         """One xdotool call, then the screen once it has settled: the input and the base64 PNG in one
         receipted exec (the room's `step`). A failed input exits non-zero and prints no screenshot."""
-        return self.exec(["step", "--settle", str(self.settle_ms), "--", *args]).strip()
+        try:
+            return self.exec(["step", "--settle", self.settle, "--", *args]).strip()
+        except RuntimeError as e:
+            # A desktop image older than `step --settle auto` refuses the flag before it runs the input
+            # (step checks its flags first), so retrying with the old fixed wait cannot repeat an input.
+            if self.settle != "auto" or "--settle must be" not in str(e):
+                raise
+            print("room's step has no --settle auto; using a fixed 300 ms wait", file=sys.stderr)
+            self.settle = "300"
+            return self.exec(["step", "--settle", self.settle, "--", *args]).strip()
 
 
 def with_mods(mods: str | None, args: list) -> list:
@@ -156,6 +165,12 @@ def image_block(b64: str) -> dict:
     return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}}
 
 
+def settle_value(v: str) -> str:
+    if v == "auto" or (v.isdigit() and int(v) <= 10000):
+        return v
+    raise argparse.ArgumentTypeError("must be auto or milliseconds, 0 to 10000")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sandbox", required=True, help="sealed sandbox id with the desktop running")
@@ -168,14 +183,15 @@ def main() -> int:
                     help="run the last input of a turn and its screenshot as one exec (the room's `step`), "
                          "one round trip per step, not two. On by default; --no-one-call-steps sends the "
                          "input and the screenshot as two execs, for a desktop image without `step`")
-    ap.add_argument("--settle-ms", type=int, default=300,
-                    help="with one-call steps: milliseconds to let the screen settle before the screenshot (0 to 10000)")
+    ap.add_argument("--settle", type=settle_value, default="auto",
+                    help="with one-call steps: how long to wait after the input before the screenshot. auto (the "
+                         "default) returns once the screen has been quiet for 50 ms, at most 1 s; a number is a "
+                         "fixed wait in milliseconds (0 to 10000)")
+    ap.add_argument("--settle-ms", dest="settle", type=settle_value, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     args = ap.parse_args()
 
-    if not 0 <= args.settle_ms <= 10000:
-        ap.error("--settle-ms must be 0 to 10000")
     room = Room(args.sandbox)
-    room.settle_ms = args.settle_ms
+    room.settle = args.settle
     run_dir = Path(args.out) / dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     run_dir.mkdir(parents=True, exist_ok=True)
     shots = 0

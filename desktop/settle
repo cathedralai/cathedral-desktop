@@ -1,0 +1,107 @@
+#!/usr/bin/python3 -IS
+# Wait until the screen stops changing: return once X DAMAGE has reported nothing for --quiet ms,
+# or at --max ms, whichever comes first. `step --settle auto` runs this between the input and the
+# screenshot, in place of a fixed sleep: a menu that paints in 60 ms no longer waits 300 ms, and a
+# page that keeps painting is not cut off at an arbitrary moment (up to the cap).
+# Usage: settle [--quiet MS] [--max MS] [--min MS] [--verbose]   (defaults 50, 1000, 0)
+# Exit 0 when settled or at the cap (nothing on stdout), 2 for a bad flag, 4 when the display or the
+# DAMAGE extension is not there, so a caller can fall back to a fixed wait.
+# Standard library only (ctypes on libX11 and libXdamage, which x11vnc and chromium already pull in),
+# and -IS skips site and user paths: this runs once per agent step, so start-up time is the cost.
+import ctypes
+import os
+import select
+import sys
+import time
+
+
+def fail(msg, code):
+    sys.stderr.write("settle: " + msg + "\n")
+    sys.exit(code)
+
+
+def main(argv):
+    opts = {"--quiet": 50, "--max": 1000, "--min": 0}
+    verbose = False
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--verbose":
+            verbose = True
+        elif a in opts:
+            v = argv[i + 1] if i + 1 < len(argv) else ""
+            if not v.isdigit() or int(v) > 10000:
+                fail(a + " must be milliseconds, 0 to 10000", 2)
+            opts[a] = int(v)
+            i += 1
+        else:
+            fail("unknown argument " + a, 2)
+        i += 1
+    if opts["--quiet"] < 1 or opts["--max"] < 1:
+        fail("--quiet and --max must be at least 1", 2)
+    quiet, cap, floor = opts["--quiet"] / 1000.0, opts["--max"] / 1000.0, opts["--min"] / 1000.0
+
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+        xdamage = ctypes.CDLL("libXdamage.so.1")
+    except OSError as e:
+        fail("cannot load the X libraries: %s" % e, 4)
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XDefaultRootWindow.restype = ctypes.c_ulong
+    x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    x11.XConnectionNumber.argtypes = [ctypes.c_void_p]
+    x11.XPending.argtypes = [ctypes.c_void_p]
+    x11.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    x11.XFlush.argtypes = [ctypes.c_void_p]
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    xdamage.XDamageQueryExtension.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+    xdamage.XDamageCreate.restype = ctypes.c_ulong
+    xdamage.XDamageCreate.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int]
+    xdamage.XDamageSubtract.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+
+    dpy = x11.XOpenDisplay(os.environ.get("DISPLAY", ":1").encode())
+    if not dpy:
+        fail("cannot open the display", 4)
+    ev_base, err_base = ctypes.c_int(), ctypes.c_int()
+    if not xdamage.XDamageQueryExtension(dpy, ctypes.byref(ev_base), ctypes.byref(err_base)):
+        fail("the display has no DAMAGE extension", 4)
+    damage_notify = ev_base.value  # XDamageNotify is event 0 of the extension
+    # ReportNonEmpty: one event when the damaged region goes from empty to non-empty. Subtracting
+    # after each event empties it again, so the server sends one event per burst, not per rectangle.
+    # Damage on the root window covers everything drawn on screen, child windows and compositor alike.
+    damage = xdamage.XDamageCreate(dpy, x11.XDefaultRootWindow(dpy), 3)
+    x11.XFlush(dpy)
+    fd = x11.XConnectionNumber(dpy)
+    event = ctypes.create_string_buffer(192)  # sizeof(XEvent) on 64-bit Linux
+    start = last = time.monotonic()
+    events = 0
+    outcome = "cap reached"
+    while True:
+        now = time.monotonic()
+        if now - start >= cap:
+            break
+        quiet_at = max(last + quiet, start + floor)
+        if now >= quiet_at:
+            outcome = "settled"
+            break
+        if x11.XPending(dpy) == 0:
+            select.select([fd], [], [], min(quiet_at, start + cap) - now)
+        seen = False
+        while x11.XPending(dpy) > 0:
+            x11.XNextEvent(dpy, event)
+            if ctypes.c_int.from_buffer(event).value == damage_notify:
+                seen = True
+        if seen:
+            events += 1
+            last = time.monotonic()
+            xdamage.XDamageSubtract(dpy, damage, 0, 0)
+            x11.XFlush(dpy)
+    if verbose:
+        sys.stderr.write("settle: %s after %d ms, %d damage bursts\n" % (outcome, (time.monotonic() - start) * 1000, events))
+    x11.XCloseDisplay(dpy)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

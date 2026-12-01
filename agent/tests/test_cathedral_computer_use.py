@@ -32,7 +32,7 @@ class FakeRoom:
 
     def step(self, *args):
         self.receipts.append({"request_id": f"step-{len(self.receipts)}", "argv": list(args), "rc": 0,
-                              "settle_ms": getattr(self, "settle_ms", None)})
+                              "settle": getattr(self, "settle", None)})
         return PNG
 
 
@@ -119,7 +119,7 @@ class AgentLoopStatusTests(unittest.TestCase):
         code, log = self.run_loop([turn, done], max_turns=2)
         self.assertEqual(code, 0)
         self.assertEqual([e["request_id"] for e in log["execs"]], ["shot-0", "step-1"])
-        self.assertEqual(log["execs"][1]["settle_ms"], 300)
+        self.assertEqual(log["execs"][1]["settle"], "auto")
         self.assertEqual(self.shots_written(), ["step-000.png", "step-001.png"])
 
     def test_no_one_call_steps_keeps_two_execs(self):
@@ -138,7 +138,7 @@ class AgentLoopStatusTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual([e["request_id"] for e in log["execs"]], ["shot-0", "step-1"])
         self.assertEqual(log["execs"][1]["argv"], ["mousemove", 12, 34, "click", "--delay", 0, 1])
-        self.assertEqual(log["execs"][1]["settle_ms"], 120)
+        self.assertEqual(log["execs"][1]["settle"], "120")
         # The fused screenshot is kept on disk like any other: the first look plus the step.
         self.assertEqual(self.shots_written(), ["step-000.png", "step-001.png"])
 
@@ -196,6 +196,62 @@ class AgentLoopStatusTests(unittest.TestCase):
     def test_settle_ms_out_of_range_is_refused(self):
         with self.assertRaises(SystemExit):
             self.run_loop([], extra=("--settle-ms", "20000"))
+
+    def click_turn(self, extra=()):
+        turn = types.SimpleNamespace(stop_reason="tool_use", content=[self.tool("c1", "left_click", coordinate=[12, 34])])
+        done = types.SimpleNamespace(stop_reason="end_turn", content=[])
+        code, log = self.run_loop([turn, done], max_turns=2, extra=extra)
+        self.assertEqual(code, 0)
+        return log["execs"][1]["settle"]
+
+    def test_settle_is_auto_by_default(self):
+        self.assertEqual(self.click_turn(), "auto")
+
+    def test_settle_takes_a_fixed_wait(self):
+        self.assertEqual(self.click_turn(("--settle", "0")), "0")
+
+    def test_settle_takes_the_top_of_the_range(self):
+        self.assertEqual(self.click_turn(("--settle", "10000")), "10000")
+
+    def test_settle_ms_still_works(self):
+        """Old commands keep working: --settle-ms is the fixed wait it always was."""
+        self.assertEqual(self.click_turn(("--settle-ms", "250")), "250")
+
+    def test_bad_settle_is_refused(self):
+        for bad in ("10001", "-1", "fast", "", "1.5"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                self.run_loop([], extra=("--settle", bad))
+
+    def test_old_step_without_auto_falls_back_to_a_fixed_wait(self):
+        """A room whose step predates --settle auto refuses the flag before the input; the agent retries
+        once with 300 ms and keeps that for the rest of the run."""
+        room = self.agent.Room("r")
+        calls = []
+
+        def fake_exec(argv, timeout=40):
+            calls.append(list(argv))
+            if argv[2] == "auto":
+                raise RuntimeError("exec rc=2: step: --settle must be milliseconds, 0 to 10000")
+            return PNG + "\n"
+
+        room.exec = fake_exec
+        with patch("sys.stderr"):
+            self.assertEqual(room.step("click", 1), PNG)
+            self.assertEqual(room.step("click", 1), PNG)
+        self.assertEqual([c[:3] for c in calls], [["step", "--settle", "auto"], ["step", "--settle", "300"], ["step", "--settle", "300"]])
+
+    def test_other_step_failures_are_not_retried(self):
+        room = self.agent.Room("r")
+        calls = []
+
+        def fake_exec(argv, timeout=40):
+            calls.append(list(argv))
+            raise RuntimeError("exec rc=3: step: the input failed")
+
+        room.exec = fake_exec
+        with self.assertRaises(RuntimeError):
+            room.step("click", 1)
+        self.assertEqual(len(calls), 1)
 
     def test_api_error_keeps_log_incomplete(self):
         def fail(**_kwargs):

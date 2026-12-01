@@ -122,6 +122,20 @@ if [ "$sm" = ffd8 ] && [ "$ss" -gt 1000 ] && [ "$lok" = 1 ]; then ok "step did t
 out="$(x step -- no-such-xdotool-command 2>/dev/null)"; rc=$?
 if [ "$rc" = 3 ] && [ -z "$out" ]; then ok "step prints no screenshot when the input fails (exit 3)"; else bad "step with a bad input: exit $rc, ${#out} bytes printed"; fi
 x step --settle abc >/dev/null 2>&1; [ $? = 2 ] && ok "step refuses a bad --settle" || bad "step accepted a bad --settle"
+# settle: wait until the screen is quiet (no X DAMAGE for 50 ms, at most 1 s), what `step --settle auto` runs
+# in place of a fixed sleep. Timed inside the room, so docker exec start-up is not counted.
+st="$(x bash -c 's=$(date +%s%N); settle --max 1000 --verbose 2>&1; echo "rc=$? ms=$(( ($(date +%s%N) - s) / 1000000 ))"' 2>/dev/null)"
+src="$(echo "$st" | sed -n 's/^rc=\([0-9]*\) ms=.*/\1/p')"; sms="$(echo "$st" | sed -n 's/^rc=[0-9]* ms=\([0-9]*\)$/\1/p')"
+if [ "$src" = 0 ] && [ -n "$sms" ] && [ "$sms" -lt 1200 ]; then ok "settle returns on an idle desktop in $sms ms ($(echo "$st" | head -1))"; else bad "settle on an idle desktop: $st"; fi
+# The positive control: while the background keeps changing, settle must wait to its cap, not return early.
+busy="$(x bash -c 'export DISPLAY=:1; (for i in $(seq 150); do xsetroot -solid "$(printf "#%02x2030" $((i * 7 % 256)))"; sleep 0.02; done) & sleep 0.1; settle --max 1000 --verbose 2>&1; kill $! 2>/dev/null; wait' 2>/dev/null)"
+case "$busy" in *"cap reached"*) ok "settle waits while the screen keeps changing ($busy)" ;; *) bad "settle on a changing screen said '$busy', want the cap" ;; esac
+x settle --quiet abc >/dev/null 2>&1; [ $? = 2 ] && ok "settle refuses a bad flag" || bad "settle accepted a bad flag"
+x step --settle auto --jpeg 60 --scale 50 -- mousemove 333 244 2>/dev/null | tr -d '\n' | base64 -d > /tmp/smoke-auto.jpg 2>/dev/null
+am="$(head -c 2 /tmp/smoke-auto.jpg | od -An -tx1 | tr -d ' \n')"; loc="$(x env DISPLAY=:1 xdotool getmouselocation 2>/dev/null)"
+case "$loc" in *"x:333 y:244"*) alok=1 ;; *) alok=0 ;; esac
+if [ "$am" = ffd8 ] && [ "$alok" = 1 ]; then ok "step --settle auto did the input and returned a JPEG"; else bad "step --settle auto: magic=$am pointer=$loc"; fi
+echo "info median of 15, in the room, $SERVER under $RUNTIME: step --settle auto $(med step --settle auto --jpeg 60 --scale 50 -- mousemove 200 300 click 1) ms; step --settle 300 (the agent's old default) $(med step --settle 300 --jpeg 60 --scale 50 -- mousemove 200 300 click 1) ms"
 two() { x bash -c 'for i in $(seq 15); do s=$(date +%s%N); env DISPLAY=:1 xdotool mousemove 200 300 click 1 >/dev/null 2>&1; shot --jpeg 60 --scale 50 >/dev/null 2>&1; e=$(date +%s%N); echo $(( (e-s)/1000000 )); done | sort -n | sed -n 8p'; }
 echo "info median of 15, in the room, $SERVER under $RUNTIME: click then screenshot as two commands $(two) ms; step --settle 0 (one command) $(med step --settle 0 --jpeg 60 --scale 50 -- mousemove 200 300 click 1) ms. Through the API each command is also one exec round trip, which this does not measure"
 # Asking for the other display server on a running desktop must refuse and leave everything as it was.
