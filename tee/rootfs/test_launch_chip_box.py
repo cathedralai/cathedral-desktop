@@ -68,6 +68,20 @@ class LaunchChipBoxTests(unittest.TestCase):
         for flag, key in (("-bios", "firmware"), ("-kernel", "kernel"), ("-initrd", "initrd")):
             self.assertEqual(self.after(argv, flag), [str(self.dir / self.manifest["inputs"][key]["file"])])
 
+    def test_rootfs_drives_are_squashfs_then_verity(self):
+        """The measured dm-mod.create names /dev/vda for data and /dev/vdb for the hash tree."""
+        drives = self.after(self.argv(), "-drive")
+        self.assertEqual([d.split(",")[0] for d in drives],
+                         [f"file={self.dir}/desktop.squashfs", f"file={self.dir}/desktop.verity"])
+        self.assertIn("/dev/vda /dev/vdb", self.manifest["cmdline"])
+
+    def test_the_qemu_name_matches_the_runbook_cleanup_pattern(self):
+        argv = self.argv()
+        self.assertEqual(argv[:3], ["qemu-system-x86_64", "-name", "tee-chip-box-18443"])
+        runbook = (HERE / "RUNBOOK-chip-check.md").read_text()
+        self.assertIn('pkill -KILL -f "^qemu-system-x86_64 -name tee-chip-box-"', runbook)
+        self.assertNotIn('pkill -f "$DIR"', runbook)
+
     def test_network_is_loopback_forwards_only(self):
         argv = self.argv()
         self.assertEqual(self.after(argv, "-netdev"),
