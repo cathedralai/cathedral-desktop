@@ -127,10 +127,35 @@ x step --settle abc >/dev/null 2>&1; [ $? = 2 ] && ok "step refuses a bad --sett
 st="$(x bash -c 's=$(date +%s%N); settle --max 1000 --verbose 2>&1; echo "rc=$? ms=$(( ($(date +%s%N) - s) / 1000000 ))"' 2>/dev/null)"
 src="$(echo "$st" | sed -n 's/^rc=\([0-9]*\) ms=.*/\1/p')"; sms="$(echo "$st" | sed -n 's/^rc=[0-9]* ms=\([0-9]*\)$/\1/p')"
 if [ "$src" = 0 ] && [ -n "$sms" ] && [ "$sms" -lt 1200 ]; then ok "settle returns on an idle desktop in $sms ms ($(echo "$st" | head -1))"; else bad "settle on an idle desktop: $st"; fi
-# The positive control: while a window keeps drawing (ico animates without pause), settle must wait to
-# its cap, not return early. A window, not the root background: under the compositor the overlay covers
-# the root, so painting the root alone changes nothing on screen (an xsetroot loop showed exactly that).
-busy="$(x bash -c 'export DISPLAY=:1; ico >/dev/null 2>&1 & sleep 1; pgrep -x ico >/dev/null || echo "ico did not start"; settle --max 1000 --verbose 2>&1; kill $! 2>/dev/null; wait' 2>/dev/null)"
+# The positive control: while a window repaints every 10 ms, settle must wait to its cap, not return early.
+# A window we draw ourselves, not the root background (under the compositor the overlay covers the root, so
+# an xsetroot loop changes nothing on screen) and not ico (it drew in some jobs and stalled in others).
+docker exec -i "$cid" sh -c 'cat > /tmp/draw.py' <<'PY'
+import ctypes, time
+x = ctypes.CDLL("libX11.so.6")
+P, U, I = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int
+x.XOpenDisplay.restype, x.XOpenDisplay.argtypes = P, [ctypes.c_char_p]
+x.XDefaultRootWindow.restype, x.XDefaultRootWindow.argtypes = U, [P]
+x.XCreateSimpleWindow.restype = U
+x.XCreateSimpleWindow.argtypes = [P, U, I, I, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, U, U]
+x.XMapRaised.argtypes = [P, U]
+x.XDefaultGC.restype, x.XDefaultGC.argtypes = P, [P, I]
+x.XSetForeground.argtypes = [P, P, U]
+x.XFillRectangle.argtypes = [P, U, P, I, I, ctypes.c_uint, ctypes.c_uint]
+x.XFlush.argtypes = [P]
+d = x.XOpenDisplay(b":1")
+w = x.XCreateSimpleWindow(d, x.XDefaultRootWindow(d), 100, 100, 320, 200, 0, 0, 0)
+x.XMapRaised(d, w)
+gc = x.XDefaultGC(d, 0)
+end, i = time.monotonic() + 3, 0
+while time.monotonic() < end:
+    x.XSetForeground(d, gc, (i * 0x0a0703) & 0xFFFFFF)
+    x.XFillRectangle(d, w, gc, 0, 0, 320, 200)
+    x.XFlush(d)
+    i += 1
+    time.sleep(0.01)
+PY
+busy="$(x bash -c 'export DISPLAY=:1; python3 -IS /tmp/draw.py & sleep 1; settle --max 1000 --verbose 2>&1; wait' 2>&1)"
 case "$busy" in *"cap reached"*) ok "settle waits while a window keeps drawing ($busy)" ;; *) bad "settle while a window keeps drawing said '$busy', want the cap" ;; esac
 x settle --quiet abc >/dev/null 2>&1; [ $? = 2 ] && ok "settle refuses a bad flag" || bad "settle accepted a bad flag"
 x step --settle auto --jpeg 60 --scale 50 -- mousemove 333 244 2>/dev/null | tr -d '\n' | base64 -d > /tmp/smoke-auto.jpg 2>/dev/null
