@@ -51,6 +51,9 @@ uv venv .venv && uv pip install --python .venv/bin/python anthropic
 Each step is one exec by default: the last input of a turn runs through the room's `step`, which
 returns the screenshot in the same exec (`--settle-ms`, default 300, is the wait before it).
 `--no-one-call-steps` sends the input and the screenshot as two execs, for an image without `step`.
+Screenshots go to the model as JPEG at quality 75, scaled to 80 percent (1024x640 of a 1280x800
+desktop). The model clicks in screenshot pixels and the agent maps each coordinate back to the desktop.
+`--png` and `--scale 100` send the full-size PNG as before; `--display WxH` names another desktop size.
 
 Screenshots and `receipts.json` land in `runs/<timestamp>/`. The log records exec request IDs, not
 signed receipt IDs; `complete: true` means the agent ended normally, not that the receipts passed

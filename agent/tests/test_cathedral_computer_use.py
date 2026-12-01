@@ -103,14 +103,15 @@ class AgentLoopStatusTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(log["complete"])
         self.assertEqual([item["request_id"] for item in log["execs"]], ["shot-0", "action-1", "shot-2"])
-        self.assertEqual(log["execs"][1]["argv"], ["mousemove", 12, 34, "click", 1])
+        # Default screenshots are 80 percent of the desktop, so the model's (12, 34) is desktop (15, 43).
+        self.assertEqual(log["execs"][1]["argv"], ["mousemove", 15, 43, "click", 1])
 
     def tool(self, call_id, name, **inp):
         return types.SimpleNamespace(type="tool_use", id=call_id, name=name, toolset_name="computer", input=inp)
 
     def shots_written(self):
         run_dir = next(Path(self.tmp.name).iterdir())
-        return sorted(f.name for f in run_dir.glob("step-*.png"))
+        return sorted(f.name for f in run_dir.glob("step-*"))
 
     def test_a_click_is_one_exec_by_default(self):
         """One-call steps are the default: the click and its screenshot are one exec, the room's `step`."""
@@ -120,7 +121,7 @@ class AgentLoopStatusTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual([e["request_id"] for e in log["execs"]], ["shot-0", "step-1"])
         self.assertEqual(log["execs"][1]["settle_ms"], 300)
-        self.assertEqual(self.shots_written(), ["step-000.png", "step-001.png"])
+        self.assertEqual(self.shots_written(), ["step-000.jpg", "step-001.jpg"])
 
     def test_no_one_call_steps_keeps_two_execs(self):
         """--no-one-call-steps: the input, then a separate screenshot, as before (an image without `step`)."""
@@ -129,7 +130,7 @@ class AgentLoopStatusTests(unittest.TestCase):
         code, log = self.run_loop([turn, done], max_turns=2, extra=("--no-one-call-steps",))
         self.assertEqual(code, 0)
         self.assertEqual([e["request_id"] for e in log["execs"]], ["shot-0", "action-1", "shot-2"])
-        self.assertEqual(self.shots_written(), ["step-000.png", "step-001.png"])
+        self.assertEqual(self.shots_written(), ["step-000.jpg", "step-001.jpg"])
 
     def test_one_call_steps_fuses_the_click_and_its_screenshot(self):
         turn = types.SimpleNamespace(stop_reason="tool_use", content=[self.tool("c1", "left_click", coordinate=[12, 34])])
@@ -137,10 +138,10 @@ class AgentLoopStatusTests(unittest.TestCase):
         code, log = self.run_loop([turn, done], max_turns=2, extra=("--settle-ms", "120"))
         self.assertEqual(code, 0)
         self.assertEqual([e["request_id"] for e in log["execs"]], ["shot-0", "step-1"])
-        self.assertEqual(log["execs"][1]["argv"], ["mousemove", 12, 34, "click", "--delay", 0, 1])
+        self.assertEqual(log["execs"][1]["argv"], ["mousemove", 15, 43, "click", "--delay", 0, 1])
         self.assertEqual(log["execs"][1]["settle_ms"], 120)
         # The fused screenshot is kept on disk like any other: the first look plus the step.
-        self.assertEqual(self.shots_written(), ["step-000.png", "step-001.png"])
+        self.assertEqual(self.shots_written(), ["step-000.jpg", "step-001.jpg"])
 
     def test_one_call_steps_fuses_only_the_last_input_of_a_turn(self):
         turn = types.SimpleNamespace(stop_reason="tool_use", content=[
@@ -191,7 +192,7 @@ class AgentLoopStatusTests(unittest.TestCase):
         result = seen["calls"][1][-1]["content"][0]
         self.assertTrue(result["is_error"])
         self.assertEqual([c["type"] for c in result["content"]], ["text"])  # the error, and no image
-        self.assertEqual(self.shots_written(), ["step-000.png"])
+        self.assertEqual(self.shots_written(), ["step-000.jpg"])
 
     def test_settle_ms_out_of_range_is_refused(self):
         with self.assertRaises(SystemExit):
@@ -304,7 +305,7 @@ class JpegOptionTests(unittest.TestCase):
         room.step("click", 1)
         self.assertEqual(seen, [["shot", "--b64", "--jpeg", "70"], ["step", "--settle", "300", "--jpeg", "70", "--", "click", 1]])
 
-    def test_default_is_png_with_no_flag(self):
+    def test_a_room_alone_sends_no_flags(self):
         room, seen = self.agent.Room("r"), []
         room.exec = lambda argv, **_: seen.append(argv) or "B64"
         room.screenshot()
@@ -333,3 +334,78 @@ class JpegOptionTests(unittest.TestCase):
         for q in ("0", "101"):
             with self.assertRaises(SystemExit):
                 self.run_with(["--jpeg", q])
+
+
+class SmallScreenshotTests(unittest.TestCase):
+    """Default screenshots are JPEG 75 at 80 percent; the model's coordinates are mapped back to the desktop."""
+
+    def setUp(self):
+        with patch.dict(sys.modules, {"anthropic": types.ModuleType("anthropic")}):
+            spec = importlib.util.spec_from_file_location("cathedral_computer_use_small", SCRIPT)
+            self.agent = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(self.agent)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def run_with(self, extra, turns=()):
+        sent, rooms = [], []
+
+        class Captured(FakeRoom):
+            def __init__(self, sandbox_id):
+                super().__init__(sandbox_id)
+                rooms.append(self)
+
+        replies = iter([*turns, types.SimpleNamespace(stop_reason="end_turn", content=[])])
+        client = types.SimpleNamespace(beta=types.SimpleNamespace(messages=types.SimpleNamespace(
+            create=lambda **kwargs: sent.append(kwargs) or next(replies))))
+        argv = ["cathedral_computer_use.py", "--sandbox", "r", "--task", "t", "--max-turns", str(len(turns) + 1),
+                "--out", self.tmp.name, *extra]
+        with patch.object(self.agent, "Room", Captured), patch.object(self.agent.anthropic, "Anthropic", return_value=client, create=True), \
+                patch.object(sys, "argv", argv):
+            code = self.agent.main()
+        return code, sent, rooms[0]
+
+    def test_default_is_jpeg_75_at_80_percent(self):
+        code, sent, room = self.run_with([])
+        self.assertEqual(code, 0)
+        self.assertEqual(room.shot_args, ["--jpeg", "75", "--scale", "80"])
+        self.assertEqual(room.scale, 80)
+        self.assertIn("Screenshots are 1024x640 pixels", sent[0]["system"])
+        self.assertEqual(sent[0]["messages"][0]["content"][1]["source"]["media_type"], "image/jpeg")
+
+    def test_png_at_full_size_is_the_old_behaviour(self):
+        turn = types.SimpleNamespace(stop_reason="tool_use", content=[types.SimpleNamespace(
+            type="tool_use", id="c1", name="left_click", toolset_name="computer", input={"coordinate": [12, 34]})])
+        code, sent, room = self.run_with(["--png", "--scale", "100"], [turn])
+        self.assertEqual(code, 0)
+        self.assertEqual(room.shot_args, [])
+        self.assertIn("Screenshots are 1280x800 pixels", sent[0]["system"])
+        self.assertEqual(sent[0]["messages"][0]["content"][1]["source"]["media_type"], "image/png")
+        self.assertEqual(room.receipts[1]["argv"], ["mousemove", 12, 34, "click", "--delay", 0, 1])
+
+    def test_other_display_sizes_set_the_screenshot_size(self):
+        _, sent, _ = self.run_with(["--display", "1920x1080", "--scale", "50"])
+        self.assertIn("Screenshots are 960x540 pixels", sent[0]["system"])
+
+    def test_bad_values_are_refused(self):
+        for extra in (["--scale", "0"], ["--scale", "101"], ["--png", "--jpeg", "70"], ["--display", "big"]):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                self.run_with(extra)
+
+    def argv(self, name, **inp):
+        room = FakeRoom("r")
+        room.scale = 80
+        self.agent.do_action(room, name, inp, [])
+        return room.receipts[-1]["argv"]
+
+    def test_coordinates_are_mapped_back_to_the_desktop(self):
+        self.assertEqual(self.argv("left_click", coordinate=[1023, 639])[:3], ["mousemove", 1279, 799])
+        self.assertEqual(self.argv("mouse_move", coordinate=[0, 0]), ["mousemove", 0, 0])
+        self.assertEqual(self.argv("left_click_drag", start_coordinate=[100, 200], coordinate=[400, 300]),
+                         ["mousemove", 125, 250, "mousedown", 1, "mousemove", "--sync", 500, 375, "mouseup", 1])
+        self.assertEqual(self.argv("scroll", coordinate=[8, 8], scroll_direction="down", scroll_amount=1)[:3], ["mousemove", 10, 10])
+
+    def test_cursor_position_is_reported_in_screenshot_pixels(self):
+        room = FakeRoom("r")
+        room.scale = 80
+        self.assertEqual(self.agent.do_action(room, "cursor_position", {}), "X=4, Y=5")  # desktop (5, 6)
