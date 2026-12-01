@@ -325,21 +325,25 @@ class AgentLoopStatusTests(unittest.TestCase):
         self.assertEqual([c[:3] for c in calls], [["step", "--settle", "auto"], ["step", "--settle", "300"], ["step", "--settle", "300"]])
 
     def test_other_step_failures_are_not_retried(self):
-        """The input is never sent twice: a failed step is followed only by a screenshot."""
-        room = self.agent.Room("r")
-        calls = []
+        """The input is never sent twice: a failed step is followed only by a screenshot. Covers step's own
+        3 and 4 and ctcli's 1 (error, possibly after the send), 125 (sent, answer unverified) and 130."""
+        for rc in (1, 3, 4, 125, 130):
+            with self.subTest(rc=rc):
+                room = self.agent.Room("r")
+                calls = []
 
-        def fake_exec(argv, timeout=40):
-            calls.append(list(argv))
-            if argv[0] == "step":
-                raise self.agent.ExecError(4, "step: settle ended with exit 6; the input may have been sent")
-            return PNG + "\n"
+                def fake_exec(argv, timeout=40):
+                    calls.append(list(argv))
+                    if argv[0] == "step":
+                        raise self.agent.ExecError(rc, "the input may have been sent")
+                    return PNG + "\n"
 
-        room.exec = fake_exec
-        with patch.object(self.agent.time, "sleep"), self.assertRaises(self.agent.InputMayHaveHappened) as caught:
-            room.step("click", 1)
-        self.assertEqual([c[0] for c in calls], ["step", "shot"])
-        self.assertEqual(caught.exception.b64, PNG)
+                room.exec = fake_exec
+                with patch.object(self.agent.time, "sleep"), \
+                        self.assertRaises(self.agent.InputMayHaveHappened) as caught:
+                    room.step("click", 1)
+                self.assertEqual([c[0] for c in calls], ["step", "shot"])
+                self.assertEqual(caught.exception.b64, PNG)
 
     def test_a_usage_error_after_the_old_step_fallback_stays_an_error(self):
         room = self.agent.Room("r")
