@@ -48,7 +48,7 @@
   //        certs=URL base serving vcek.der for the chip (optional; else the box's certs or KDS via `kds=`),
   // Fragment (after #, never sent to the relay, removed from the address bar on load):
   //        ticket=<single-use ticket from mint_ticket.py, one per view: a reload needs a fresh one>,
-  //        vncpw=<only for a box whose x11vnc has a password>.
+  //        vncpw=<only for a box whose VNC server has a password>.
   import { SealedStream, websocketPipe } from './sealed-stream.js';
   import { readLink, cleanSearch, linkProblem, hostedLabel } from './link.js';
   const link = readLink(location);
@@ -83,8 +83,8 @@
                           link.vncpw ? { credentials: { password: link.vncpw } } : undefined);
       rfb.scaleViewport = true; rfb.background = '#000';
       rfb.addEventListener('connect', () => { set('link', 'on', `sealed ${target}`); rfb.focus(); });
-      // A box whose x11vnc wants a password: ask for it rather than letting the session time out.
-      // A TEE box runs x11vnc with no password; the sealed stream is the gate.
+      // A box whose VNC server wants a password: ask for it rather than letting the session time out.
+      // A TEE box runs TigerVNC with no password; the sealed stream is the gate.
       rfb.addEventListener('credentialsrequired', () => {
         set('link', 'wait', 'desktop password');
         const pw = window.prompt('This desktop asks for a VNC password.');
