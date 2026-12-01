@@ -34,7 +34,7 @@ Kernel options the guest needs built in: `SQUASHFS`, `DM_VERITY`, `DM_INIT`, `OV
 ## Inside the box
 
 `box-init` brings up eth0 by DHCP, starts `boxd` (8443 TLS line protocol, 8444 sealed stream),
-`desktop-up` (Xvfb 1280x800, openbox, picom, tint2, x11vnc on localhost), and Chromium with
+`desktop-up` (TigerVNC 1280x800 on localhost, openbox, tint2; Xvfb and x11vnc stay as the fallback), and Chromium with
 `--remote-debugging-port=9222` on localhost. Console lines: `NET`, `KEY`, `CERT`, `STREAMKEY`,
 `BINDING`, `ATTEST`, `LISTEN`, `DESKTOP ready`. `HALT` on the console powers off.
 
