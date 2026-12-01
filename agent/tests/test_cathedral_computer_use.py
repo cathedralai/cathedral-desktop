@@ -56,10 +56,30 @@ class FakeRoom:
             return f"{self.desktop[0]} {self.desktop[1]}\n"
         return "X=5\nY=6\n" if args and args[0] == "getmouselocation" else ""
 
-    def step(self, *args):
+    def step(self, *args, settle=None):
         self.receipts.append({"request_id": f"step-{len(self.receipts)}", "argv": list(args), "rc": 0,
-                              "settle": getattr(self, "settle", None)})
+                              "settle": settle or getattr(self, "settle", None)})
         return self.image()
+
+    def load_evidence(self, path):
+        self.evidence = str(path)
+        return True
+
+
+def no_real_subprocess(cmd, *_a, **_kw):
+    raise AssertionError(f"a test reached a real subprocess (it would run the real ctcli): {cmd}")
+
+
+_guard = patch("subprocess.run", side_effect=no_real_subprocess)
+
+
+def setUpModule():
+    """No test may run the real ctcli: it would act with whatever login this machine has."""
+    _guard.start()
+
+
+def tearDownModule():
+    _guard.stop()
 
 
 class AgentLoopStatusTests(unittest.TestCase):
@@ -128,9 +148,10 @@ class AgentLoopStatusTests(unittest.TestCase):
         code, log = self.run_loop([action, done], max_turns=2)
         self.assertEqual(code, 0)
         self.assertTrue(log["complete"])
-        self.assertEqual([item["request_id"] for item in log["execs"]], ["shot-0", "action-1", "shot-2"])
+        self.assertEqual([item["request_id"] for item in log["execs"]], ["shot-0", "step-1"])
         # Default screenshots are 80 percent of the desktop, so the model's (12, 34) is desktop (15, 43).
-        self.assertEqual(log["execs"][1]["argv"], ["mousemove", 15, 43, "click", 1])
+        # A step clicks with no hold (#33).
+        self.assertEqual(log["execs"][1]["argv"], ["mousemove", 15, 43, "click", "--delay", 0, 1])
 
     def tool(self, call_id, name, **inp):
         return types.SimpleNamespace(type="tool_use", id=call_id, name=name, toolset_name="computer", input=inp)
@@ -189,13 +210,57 @@ class AgentLoopStatusTests(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertEqual([e["request_id"] for e in log["execs"]], ids)
 
-    def test_one_call_steps_with_a_screenshot_last_changes_nothing(self):
+    def test_input_then_screenshot_is_one_step(self):
+        """The live run of 1 Dec: every turn ended in a screenshot, so no step ever fired. Now it does."""
         turn = types.SimpleNamespace(stop_reason="tool_use", content=[
             self.tool("c1", "left_click", coordinate=[12, 34]), self.tool("c2", "screenshot")])
         done = types.SimpleNamespace(stop_reason="end_turn", content=[])
         code, log = self.run_loop([turn, done], max_turns=2, extra=())
         self.assertEqual(code, 0)
-        self.assertEqual([e["request_id"] for e in log["execs"]], ["shot-0", "action-1", "shot-2"])
+        self.assertEqual([e["request_id"] for e in log["execs"]], ["shot-0", "step-1"])
+        self.assertEqual(log["execs"][1]["settle"], "auto")
+        self.assertEqual(self.shots_written(), ["step-000.jpg", "step-001.jpg"])
+
+    def test_input_wait_screenshot_is_one_step_that_waits_as_asked(self):
+        turn = types.SimpleNamespace(stop_reason="tool_use", content=[
+            self.tool("c1", "left_click", coordinate=[12, 34]), self.tool("c2", "wait", duration=1),
+            self.tool("c3", "wait", duration=0.5), self.tool("c4", "screenshot")])
+        done = types.SimpleNamespace(stop_reason="end_turn", content=[])
+        with patch.object(self.agent.time, "sleep") as sleep:
+            code, log = self.run_loop([turn, done], max_turns=2, extra=())
+        self.assertEqual(code, 0)
+        self.assertEqual([e["request_id"] for e in log["execs"]], ["shot-0", "step-1"])
+        self.assertEqual(log["execs"][1]["settle"], "1500")
+        sleep.assert_not_called()  # the step waited; the agent does not wait again
+
+    def test_input_then_wait_with_no_screenshot_is_one_step(self):
+        turn = types.SimpleNamespace(stop_reason="tool_use", content=[
+            self.tool("c1", "type", text="hi"), self.tool("c2", "wait", duration=2)])
+        done = types.SimpleNamespace(stop_reason="end_turn", content=[])
+        code, log = self.run_loop([turn, done], max_turns=2, extra=())
+        self.assertEqual([e["request_id"] for e in log["execs"]], ["shot-0", "step-1"])
+        self.assertEqual(log["execs"][1]["settle"], "2000")
+
+    def test_turns_that_must_not_fuse(self):
+        """A wait over step's 10 s cap, a screenshot before a wait, or another action after the input."""
+        cases = (
+            ([("left_click", {"coordinate": [12, 34]}), ("wait", {"duration": 11}), ("screenshot", {})],
+             ["shot-0", "action-1", "shot-2"]),
+            ([("left_click", {"coordinate": [12, 34]}), ("screenshot", {}), ("wait", {"duration": 1})],
+             ["shot-0", "action-1", "shot-2", "shot-3"]),
+            ([("left_click", {"coordinate": [12, 34]}), ("cursor_position", {}), ("screenshot", {})],
+             ["shot-0", "action-1", "action-2", "shot-3"]),
+        )
+        for actions, ids in cases:
+            with self.subTest(actions=[a for a, _ in actions]):
+                self.tmp.cleanup(); self.tmp = tempfile.TemporaryDirectory()
+                turn = types.SimpleNamespace(stop_reason="tool_use", content=[
+                    self.tool(f"c{i}", name, **inp) for i, (name, inp) in enumerate(actions)])
+                done = types.SimpleNamespace(stop_reason="end_turn", content=[])
+                with patch.object(self.agent.time, "sleep"):
+                    code, log = self.run_loop([turn, done], max_turns=2, extra=())
+                self.assertEqual(code, 0)
+                self.assertEqual([e["request_id"] for e in log["execs"]], ids)
 
     def failing_step_turn(self, rc, shot_fails_after=False):
         """A turn whose click step exits rc, through the real Room.step; returns the tool result the model
@@ -206,6 +271,9 @@ class AgentLoopStatusTests(unittest.TestCase):
 
         class StepFails(agent.Room):
             desktop, image = FakeRoom.desktop, FakeRoom.image  # shots in the format and size asked for
+
+            def load_evidence(self, path):
+                return False
 
             def exec(self, argv, timeout=40):
                 argv = [str(a) for a in argv]
@@ -419,6 +487,54 @@ class ExecRequestLogTests(unittest.TestCase):
         for bad in ("10001", "-1", "3e2", ""):
             with self.assertRaises(self.agent.argparse.ArgumentTypeError):
                 self.agent.settle_value(bad)
+
+    def test_a_bad_wait_duration_is_not_fused_and_does_not_stop_the_turn(self):
+        tu = lambda name, **inp: types.SimpleNamespace(name=name, input=inp)
+        for bad in ("soon", None, [1]):
+            with self.subTest(duration=bad):
+                plan = self.agent.fuse_plan([tu("left_click"), tu("wait", duration=bad), tu("screenshot")], "auto")
+                self.assertEqual(plan, (None, None))
+
+    def test_evidence_is_kept_once_and_passed_to_every_exec(self):
+        room = self.agent.Room("test-room")
+        calls = []
+
+        def run(cmd, **_kw):
+            calls.append(cmd)
+            return types.SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+        with patch.object(self.agent.subprocess, "run", side_effect=run):
+            self.assertTrue(room.load_evidence("/tmp/ev.json"))
+            room.exec(["true"])
+            room.exec(["true"])
+        self.assertEqual(calls[0], ["ctcli", "sandbox", "evidence", "test-room", "-o", "/tmp/ev.json", "--force"])
+        for cmd in calls[1:]:
+            self.assertEqual(cmd[cmd.index("--evidence") + 1], "/tmp/ev.json")
+            self.assertLess(cmd.index("--evidence"), cmd.index("--"))
+        self.assertEqual(len(calls), 3)  # one download, then two execs without downloading again
+
+    def test_no_ctcli_is_a_failed_load_not_a_crash(self):
+        room = self.agent.Room("test-room")
+        with patch.object(self.agent.subprocess, "run", side_effect=FileNotFoundError("ctcli")), patch("sys.stderr"):
+            self.assertFalse(room.load_evidence("/tmp/ev.json"))
+        self.assertIsNone(room.evidence)
+
+    def test_a_125_reloads_the_evidence_and_a_failed_load_drops_it(self):
+        room = self.agent.Room("test-room")
+        room.evidence = "/tmp/ev.json"
+        answers = iter([types.SimpleNamespace(returncode=125, stdout="", stderr="unconfirmed"),
+                        types.SimpleNamespace(returncode=1, stdout="", stderr="no evidence")])
+        calls = []
+
+        def run(cmd, **_kw):
+            calls.append(cmd)
+            return next(answers)
+
+        with patch.object(self.agent.subprocess, "run", side_effect=run), patch("sys.stderr"):
+            with self.assertRaises(self.agent.ExecError):
+                room.exec(["true"])
+        self.assertEqual(calls[1][:3], ["ctcli", "sandbox", "evidence"])
+        self.assertIsNone(room.evidence)  # the reload failed, so later execs download it each time
 
     def test_logs_request_id_without_calling_it_a_receipt(self):
         room = self.agent.Room("test-room")
