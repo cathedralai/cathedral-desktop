@@ -23,6 +23,8 @@ python3 -I -m unittest discover -s tee/build/measure                    # no inp
 3. the computed fingerprint equals the manifest's, for every vCPU count the manifest lists.
 
 `manifests/run5-example.manifest.json` describes run 5 (hashes and parameters only, no binaries).
+`manifests/desktop-tigervnc-f5eb35b0.manifest.json` is the current desktop box (TigerVNC, rootfs from main
+f5eb35b0), chip-confirmed on 1 Dec 2026; its description says what evidence was kept.
 Its files are the ones named under `inputs`; put them in one folder and pass that folder.
 
 ## Manifest
