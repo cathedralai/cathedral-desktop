@@ -11,9 +11,10 @@
 # With auto, one line on stderr says how it waited (path, settle_ms, damage_events, first_burst_ms,
 # last_burst_ms, rule, result). stdout stays the image only.
 # Prints the screenshot base64 on stdout, as shot --b64 does. The screenshot flags are shot's.
-# Exit 0 with the image; 2 bad flag; 3 the input failed; 4 it is not known whether the input ran. Only 0
-# prints an image, so a caller never reads a screenshot as proof of an action that did not happen. If the
-# input ran and settle failed, step waits the old 300 ms, takes the screenshot and exits 0.
+# Exit 0 with the image; 2 bad flag (nothing ran); 3 xdotool could not start (nothing was sent); 4 the
+# input may or may not have happened. Once the input may have been sent, 4 is the only failure, so a
+# caller looks at the screen before it repeats anything. Only 0 prints an image. If the input ran and
+# settle failed, step waits the old 300 ms, takes the screenshot and exits 0.
 export DISPLAY=:1
 settle=150; shotargs=()
 while [ $# -gt 0 ]; do
@@ -32,26 +33,40 @@ if [ "$settle" != auto ]; then
   [ "$settle" -le 10000 ] || { echo "step: --settle must be auto or milliseconds, 0 to 10000" >&2; exit 2; }
 fi
 fixed() { sleep "$(printf '%d.%03d' $(($1 / 1000)) $(($1 % 1000)))"; }
+# The input without settle. xdotool runs its chain in order, so a failure part way may follow input
+# already sent: only "could not start" (126, 127 from the shell) is sure to have sent nothing.
+direct() {
+  xdotool "$@" >/dev/null
+  local rc=$?
+  case "$rc" in
+    0) ;;
+    126|127) echo "step: cannot run xdotool; nothing was sent" >&2; exit 3 ;;
+    *) echo "step: xdotool exited $rc; part of the input may have been sent" >&2; exit 4 ;;
+  esac
+}
 if [ $# -gt 0 ] && [ "$settle" = auto ]; then
   report="$(settle --report -- xdotool "$@" 2>&1)"; rc=$?
   case "$rc" in
     0) printf 'step: path=settle %s\n' "$report" >&2 ;;
-    3) printf '%s\n' "$report" >&2; echo "step: the input failed" >&2; exit 3 ;;
-    4|126|127)
-      # settle could not start (no display, no DAMAGE, not installed), so the input has NOT run:
-      # run it here with the old fixed wait, never no wait at all.
+    3) printf '%s\n' "$report" >&2; echo "step: the input could not start; nothing was sent" >&2; exit 3 ;;
+    2|4|126|127)
+      # settle refused its arguments or could not start (no display, no DAMAGE, not installed), so the
+      # input has NOT run: run it here with the old fixed wait, never no wait at all.
       [ -n "$report" ] && printf '%s\n' "$report" >&2
-      xdotool "$@" >/dev/null || { echo "step: the input failed" >&2; exit 3; }
+      direct "$@"
       fixed 300; echo "step: path=fixed settle_ms=300 result=fixed reason=settle_exit_$rc" >&2 ;;
     5) # The input ran and the wait failed: finish with the old fixed wait.
       [ -n "$report" ] && printf '%s\n' "$report" >&2
       fixed 300; echo "step: path=fixed settle_ms=300 result=fixed reason=settle_exit_5" >&2 ;;
-    *) # Not a code settle gives: it cannot be known whether the input ran, so return no screenshot.
+    *) # 6 (the input failed part way) or not a code settle gives: the input may have been sent.
       [ -n "$report" ] && printf '%s\n' "$report" >&2
-      echo "step: settle ended with exit $rc; the input may not have run" >&2; exit 4 ;;
+      echo "step: settle ended with exit $rc; the input may have been sent" >&2; exit 4 ;;
   esac
 elif [ $# -gt 0 ]; then
-  xdotool "$@" >/dev/null || { echo "step: the input failed" >&2; exit 3; }
+  direct "$@"
   fixed "$settle"
 fi
-exec shot --b64 "${shotargs[@]}"
+[ $# -gt 0 ] || exec shot --b64 "${shotargs[@]}"
+# After an input, a failed screenshot still means "the input may have happened": 4, and no image.
+img="$(shot --b64 "${shotargs[@]}")" || { echo "step: the screenshot failed after the input" >&2; exit 4; }
+printf '%s\n' "$img"

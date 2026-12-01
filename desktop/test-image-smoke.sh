@@ -120,7 +120,8 @@ loc="$(x env DISPLAY=:1 xdotool getmouselocation 2>/dev/null)"
 case "$loc" in *"x:321 y:222"*) lok=1 ;; *) lok=0 ;; esac
 if [ "$sm" = ffd8 ] && [ "$ss" -gt 1000 ] && [ "$lok" = 1 ]; then ok "step did the input and returned a JPEG ($ss bytes) in one call"; else bad "step: magic=$sm size=$ss pointer=$loc"; fi
 out="$(x step -- no-such-xdotool-command 2>/dev/null)"; rc=$?
-if [ "$rc" = 3 ] && [ -z "$out" ]; then ok "step prints no screenshot when the input fails (exit 3)"; else bad "step with a bad input: exit $rc, ${#out} bytes printed"; fi
+# xdotool started, so the input may have been sent: 4 (look before repeating), and no image.
+if [ "$rc" = 4 ] && [ -z "$out" ]; then ok "step prints no screenshot when the input fails (exit 4)"; else bad "step with a bad input: exit $rc, ${#out} bytes printed"; fi
 x step --settle abc >/dev/null 2>&1; [ $? = 2 ] && ok "step refuses a bad --settle" || bad "step accepted a bad --settle"
 # settle: what `step --settle auto` runs the input through. It baselines the screen before the input,
 # then waits by rule: a press (buttons 1 to 3, Return) never returns before 300 ms; other input returns 50 ms
@@ -263,7 +264,10 @@ nw="$(x bash -c 's=$(date +%s%N); step --settle auto -- >/dev/null 2>/tmp/nw.err
 case "$nw" in "rc=0 "*) [ -z "$(echo "$nw" | sed 1d)" ] && nwok=1 || nwok=0 ;; *) nwok=0 ;; esac
 if [ "$nwok" = 1 ]; then ok "step --settle auto with no input does not wait ($(echo "$nw" | head -1))"; else bad "step --settle auto with no input: $nw"; fi
 out="$(x step --settle auto -- no-such-xdotool-command 2>/dev/null)"; rc=$?
-if [ "$rc" = 3 ] && [ -z "$out" ]; then ok "step --settle auto prints no screenshot when the input fails (exit 3)"; else bad "step --settle auto with a bad input: exit $rc, ${#out} bytes printed"; fi
+if [ "$rc" = 4 ] && [ -z "$out" ]; then ok "step --settle auto prints no screenshot when the input fails (exit 4)"; else bad "step --settle auto with a bad input: exit $rc, ${#out} bytes printed"; fi
+# Exit 3 only when nothing can have been sent: here xdotool (and settle) cannot be found at all.
+ns="$(x bash -c 'p=$(command -v step); for s in auto 300; do PATH=/nonexistent "$p" --settle $s -- key a >/tmp/ns.out 2>/dev/null; echo "$s rc=$? bytes=$(wc -c < /tmp/ns.out)"; done' 2>&1 | tr '\n' ' ')"
+case "$ns" in "auto rc=3 bytes=0 300 rc=3 bytes=0 ") ok "step exits 3 with no image when xdotool cannot start ($ns)" ;; *) bad "step when xdotool cannot start: $ns" ;; esac
 # A click whose page comes late: the button repaints at once (press and release) and turns magenta 200 ms
 # after the release. The fixed 300 ms wait catches the page, so auto must too: not stop at the repaint.
 pr="$(x bash -c 'export DISPLAY=:1; python3 -IS /tmp/ui.py 4 & sleep 1
