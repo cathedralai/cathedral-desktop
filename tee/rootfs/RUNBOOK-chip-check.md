@@ -55,9 +55,10 @@ uptime, and the job output.
 The runner halts the box's process group on exit, including on TERM, HUP and Ctrl-C. Then copy
 `result.json` off, and run this on the host, as is:
 ```
-: "${DIR:?set DIR first}"; pkill -KILL -f "^qemu-system-x86_64 -name tee-chip-box-"; sleep 1
-pgrep -fa "^qemu-system-x86_64 -name tee-chip-box-" || echo clean; rm -rf -- "$DIR"; ls -d "$DIR" 2>&1
+( : "${DIR:?set DIR first}"; pkill -KILL -f "^qemu-system-x86_64 -name tee-chip-box-"; sleep 1
+  pgrep -fa "^qemu-system-x86_64 -name tee-chip-box-" || echo clean; rm -rf -- "$DIR"; ls -d "$DIR" 2>&1 )
 ```
+The parentheses make it one unit: with DIR unset, nothing in it runs, so it cannot print `clean`.
 It must print `clean` and `No such file or directory`; the copied mint key goes with the folder.
 
 Never match on `$DIR` with `pkill`. Unset, the pattern is empty and matches every process on the host.

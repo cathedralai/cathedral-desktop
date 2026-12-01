@@ -82,6 +82,24 @@ class LaunchChipBoxTests(unittest.TestCase):
         self.assertIn('pkill -KILL -f "^qemu-system-x86_64 -name tee-chip-box-"', runbook)
         self.assertNotIn('pkill -f "$DIR"', runbook)
 
+    def test_the_runbook_cleanup_does_nothing_and_claims_nothing_without_dir(self):
+        """Run the runbook's cleanup block with DIR unset and pkill/pgrep stubbed: no kill, no rm, no `clean`."""
+        runbook = (HERE / "RUNBOOK-chip-check.md").read_text()
+        block = runbook.split("## After", 1)[1].split("```", 2)[1].strip("\n")
+        self.assertTrue(block.startswith("( "), block)
+        stubs = self.dir / "stubs"
+        stubs.mkdir()
+        for name in ("pkill", "pgrep", "rm", "sleep"):
+            (stubs / name).write_text(f"#!/bin/sh\necho {name}-called >> {self.dir}/calls\nexit 1\n")
+            (stubs / name).chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if k != "DIR"}
+        env["PATH"] = f"{stubs}:{env['PATH']}"
+        for shell_args in (["bash", "-c", block], ["bash", "--norc", "-ic", block]):
+            r = subprocess.run(shell_args, capture_output=True, text=True, env=env)
+            self.assertNotIn("clean", r.stdout, shell_args)
+            self.assertIn("set DIR first", r.stderr, shell_args)
+        self.assertFalse((self.dir / "calls").exists(), (self.dir / "calls").read_text() if (self.dir / "calls").exists() else "")
+
     def test_network_is_loopback_forwards_only(self):
         argv = self.argv()
         self.assertEqual(self.after(argv, "-netdev"),
