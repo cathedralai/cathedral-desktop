@@ -12,6 +12,8 @@ on:
       - 'tee/rootfs/**'
       - 'tee/boxd/**'
       - 'tee/fixtures/ticket.pub'
+      - 'tee/fixtures/amd-genoa-ark.der'
+      - 'tee/fixtures/amd-genoa-ask.der'
       - 'desktop/**'
       - '.github/workflows/tee-rootfs.yml'
   push:
@@ -20,6 +22,8 @@ on:
       - 'tee/rootfs/**'
       - 'tee/boxd/**'
       - 'tee/fixtures/ticket.pub'
+      - 'tee/fixtures/amd-genoa-ark.der'
+      - 'tee/fixtures/amd-genoa-ask.der'
       - 'desktop/**'
       - '.github/workflows/tee-rootfs.yml'
   workflow_dispatch:
@@ -39,6 +43,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Require the ticket key
+        # Without it the build still succeeds and the box runs with -noticket: refuse that here.
+        run: test -s tee/fixtures/ticket.pub || { echo "::error::tee/fixtures/ticket.pub is missing or empty"; exit 1; }
       - name: Build the rootfs in debian:trixie
         # Same base digest as the room image's Dockerfile (debian:trixie-slim, resolved 2026-11-10).
         # The build runs as root and leaves some outputs mode 0600; hand them to the runner's user so
@@ -67,7 +74,10 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: tee-rootfs-${{ github.sha }}
+          # A PR run builds a merge commit that is on no branch: name it by PR number and head instead.
+          name: ${{ github.event_name == 'pull_request' && format('tee-rootfs-pr{0}-{1}', github.event.number, github.event.pull_request.head.sha) || format('tee-rootfs-main-{0}', github.sha) }}
           path: rootfs-out/
-          retention-days: 14
+          # The build is not bit-reproducible (live mirror, timestamps), so a measured rootfs must outlive
+          # its chip confirmation: keep main and manual builds for the 90-day maximum, PR builds 14 days.
+          retention-days: ${{ github.event_name == 'pull_request' && 14 || 90 }}
           if-no-files-found: error
