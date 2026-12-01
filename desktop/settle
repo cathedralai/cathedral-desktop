@@ -5,16 +5,20 @@
 #   1. Baseline: start watching X DAMAGE and empty it before the input, so drawing left over from before
 #      the click is never taken for its answer.
 #   2. Run the input.
-#   3. Wait by the kind of input (the rule):
-#      press  a button press (click, mousedown or mouseup of button 1, 2 or 3), Return or KP_Enter, typed
-#             text with a newline, or any input this cannot read: these start things that answer late
-#             (a link paints its new page after the network, often after an instant :active or focus
-#             repaint), so never return before --floor: at max(input end + floor, last change + quiet).
-#      fast   everything else (moves, scroll buttons 4 to 7, other keys, typing): once the screen has
-#             changed after the baseline, return when it has been quiet for --quiet; with no change at
-#             all, wait the --floor.
-#      Both never longer than --max. The fixed 300 ms wait they replace is the floor, so no input
-#      returns sooner than it did unless the screen showed its answer first, and a press never does.
+#   3. Wait by the kind of input (the rule). fast is an allowlist; everything else is press.
+#      fast   only when every xdotool command in the chain is a pointer move (mousemove,
+#             mousemove_relative), a scroll (click, mousedown or mouseup of button 4 to 7), typed text with
+#             no newline, or keys that are each a single printable character or one of BackSpace, Delete,
+#             Tab, ISO_Left_Tab, Escape, the arrows, Home, End, Page_Up, Page_Down, with no modifier but
+#             shift. Once the screen has changed after the baseline, return when it has been quiet for
+#             --quiet; with no change at all, wait the --floor.
+#      press  everything else: buttons 1 to 3 (mouseup alone too: links and GTK buttons fire on release),
+#             Return or KP_Enter anywhere, space, function keys, any other modifier (ctrl+r, alt+Left),
+#             and anything this does not recognise. These can start work that answers late (a link
+#             paints its page after the network, often after an instant :active repaint), so never
+#             return before --floor: at max(input end + floor, last change + quiet).
+#      Both never longer than --max. The fixed 300 ms wait they replace is the floor, so a press never
+#      returns sooner than it did, and other input only once the screen has shown its answer.
 #
 # Usage: settle [--quiet MS] [--floor MS] [--max MS] [--report] [--verbose] [-- COMMAND ARGS...]
 #        defaults 50, 300, 1000. Without a command it times from its own start, with the fast rule.
@@ -66,48 +70,77 @@ def parse(argv):
     return opts, flags, []
 
 
-COMMANDS = {"click", "mousedown", "mouseup", "mousemove", "mousemove_relative", "key", "keydown", "keyup",
-            "type", "sleep", "getmouselocation"}
-TAKES_VALUE = {"--repeat", "--delay", "--window"}
+FAST_KEYS = {"BackSpace", "Delete", "Tab", "ISO_Left_Tab", "Escape", "Left", "Right", "Up", "Down", "Home",
+             "End", "Page_Up", "Page_Down", "shift", "Shift", "Shift_L", "Shift_R"}
+SHIFT = {"shift", "Shift", "Shift_L", "Shift_R"}
+TAKES_VALUE = {"--repeat", "--delay", "--window", "--screen", "--repeat-delay", "--terminator"}
+WORDS = {"click", "mousedown", "mouseup", "mousemove", "mousemove_relative", "key", "keydown", "keyup", "type"}
+
+
+def fast_key(k):
+    *mods, key = k.split("+")
+    if any(m not in SHIFT for m in mods) or not key:
+        return False
+    return key in FAST_KEYS or (len(key) == 1 and key.isprintable() and key != " ")
 
 
 def rule_for(cmd):
-    """press or fast for an input; anything not plainly fast is press, so no input waits less than the
-    fixed 300 ms did unless it is known not to start something that answers late."""
+    """fast only for input known not to start late work (an allowlist); anything else is press, so it
+    never returns sooner than the fixed 300 ms wait did."""
     if not cmd:
-        return "fast"
-    if os.path.basename(cmd[0]) != "xdotool":
+        return "fast"  # no input: settle alone, timed from its own start
+    if os.path.basename(cmd[0]) != "xdotool" or len(cmd) < 2:
         return "press"
-    a, i, press = cmd[1:], 0, False
+    a, i = cmd[1:], 0
 
-    def options(i, stop_at_dashes=False):
-        while i < len(a) and a[i].startswith("--") and not (stop_at_dashes and a[i] == "--"):
+    def options(i):
+        while i < len(a) and a[i].startswith("--") and a[i] != "--":
+            if a[i] == "--file":
+                return None  # typed text from a file: not read here
             i += 2 if a[i] in TAKES_VALUE else 1
         return i
 
     while i < len(a):
         t = a[i]
         i += 1
-        if t in ("click", "mousedown", "mouseup"):
+        if t in ("mousemove", "mousemove_relative"):
             i = options(i)
-            if i < len(a):
-                press |= a[i] in ("1", "2", "3")
-                i += 1
-        elif t in ("key", "keydown", "keyup"):
-            i = options(i, stop_at_dashes=True)
+            if i is None:
+                return "press"
             if i < len(a) and a[i] == "--":
                 i += 1
-            while i < len(a) and a[i] not in COMMANDS:
-                press |= a[i].split("+")[-1] in ("Return", "KP_Enter")
-                i += 1
+            n = 0
+            while i < len(a) and n < 2 and a[i].lstrip("-").isdigit():
+                i, n = i + 1, n + 1
+            if n != 2:
+                return "press"
+        elif t in ("click", "mousedown", "mouseup"):
+            i = options(i)
+            if i is None or i >= len(a) or a[i] not in ("4", "5", "6", "7"):
+                return "press"
+            i += 1
         elif t == "type":  # takes every argument after it as text
-            press |= any("\n" in v or "\r" in v for v in a[i:])
-            break
-        elif t in COMMANDS or t.startswith("-") or t.lstrip("-").isdigit():
-            continue  # moves, sleeps and their numbers and options
+            i = options(i)
+            if i is None:
+                return "press"
+            text = a[i + 1:] if i < len(a) and a[i] == "--" else a[i:]
+            return "press" if any("\n" in v or "\r" in v for v in text) else "fast"
+        elif t in ("key", "keydown", "keyup"):
+            i = options(i)
+            if i is None:
+                return "press"
+            if i < len(a) and a[i] == "--":
+                i += 1
+            n = 0
+            while i < len(a) and a[i] not in WORDS:
+                if not fast_key(a[i]):
+                    return "press"
+                i, n = i + 1, n + 1
+            if n == 0:
+                return "press"
         else:
-            return "press"  # not something this reads
-    return "press" if press else "fast"
+            return "press"  # not on the list
+    return "fast"
 
 
 def run(cmd):

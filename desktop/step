@@ -4,14 +4,16 @@
 # Usage: step [--settle MS|auto] [--jpeg [Q]] [--scale PCT] [--region X,Y,W,H] -- <xdotool arguments>
 #        step [flags]        no input, just the screenshot
 # --settle MS sleeps that long after the input (default 150). --settle auto runs the input through the
-# room's `settle`, which baselines the screen before the input and waits by the kind of input: a press
-# (button 1 to 3, Return) never less than 300 ms, the old fixed wait, since its answer can come late;
-# other input 50 ms after the screen's answer stops changing, or 300 ms with no change. At most 1 s.
-# With auto, one line on stderr says how it waited (settle_ms, damage_events, first_burst_ms,
+# room's `settle`, which baselines the screen before the input and waits by the kind of input: moves,
+# scrolls, typing and plain keys (settle's allowlist) 50 ms after the screen's answer stops changing, or
+# 300 ms with no change; anything else, clicks and Return included, never less than 300 ms, the old fixed
+# wait, since its answer can come late. At most 1 s. No input, no wait.
+# With auto, one line on stderr says how it waited (path, settle_ms, damage_events, first_burst_ms,
 # last_burst_ms, rule, result). stdout stays the image only.
 # Prints the screenshot base64 on stdout, as shot --b64 does. The screenshot flags are shot's.
-# Exit 2 for a bad flag, 3 when the input failed (nothing is printed, so a caller never reads a
-# screenshot as proof of an action that did not happen).
+# Exit 0 with the image; 2 bad flag; 3 the input failed; 4 it is not known whether the input ran. Only 0
+# prints an image, so a caller never reads a screenshot as proof of an action that did not happen. If the
+# input ran and settle failed, step waits the old 300 ms, takes the screenshot and exits 0.
 export DISPLAY=:1
 settle=150; shotargs=()
 while [ $# -gt 0 ]; do
@@ -33,17 +35,20 @@ fixed() { sleep "$(printf '%d.%03d' $(($1 / 1000)) $(($1 % 1000)))"; }
 if [ $# -gt 0 ] && [ "$settle" = auto ]; then
   report="$(settle --report -- xdotool "$@" 2>&1)"; rc=$?
   case "$rc" in
-    0) printf 'step: %s\n' "$report" >&2 ;;
+    0) printf 'step: path=settle %s\n' "$report" >&2 ;;
     3) printf '%s\n' "$report" >&2; echo "step: the input failed" >&2; exit 3 ;;
     4|126|127)
       # settle could not start (no display, no DAMAGE, not installed), so the input has NOT run:
       # run it here with the old fixed wait, never no wait at all.
+      [ -n "$report" ] && printf '%s\n' "$report" >&2
       xdotool "$@" >/dev/null || { echo "step: the input failed" >&2; exit 3; }
-      fixed 300; echo "step: settle_ms=300 damage_events=unknown result=fixed (settle exit $rc)" >&2 ;;
+      fixed 300; echo "step: path=fixed settle_ms=300 result=fixed reason=settle_exit_$rc" >&2 ;;
     5) # The input ran and the wait failed: finish with the old fixed wait.
-      fixed 300; echo "step: settle_ms=300 damage_events=unknown result=fixed (settle exit 5)" >&2 ;;
+      [ -n "$report" ] && printf '%s\n' "$report" >&2
+      fixed 300; echo "step: path=fixed settle_ms=300 result=fixed reason=settle_exit_5" >&2 ;;
     *) # Not a code settle gives: it cannot be known whether the input ran, so return no screenshot.
-      printf '%s\n' "$report" >&2; echo "step: settle ended with exit $rc; the input may not have run" >&2; exit 1 ;;
+      [ -n "$report" ] && printf '%s\n' "$report" >&2
+      echo "step: settle ended with exit $rc; the input may not have run" >&2; exit 4 ;;
   esac
 elif [ $# -gt 0 ]; then
   xdotool "$@" >/dev/null || { echo "step: the input failed" >&2; exit 3; }

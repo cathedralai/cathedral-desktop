@@ -209,9 +209,9 @@ def main() -> int:
                          "input and the screenshot as two execs, for a desktop image without `step`")
     ap.add_argument("--settle", type=settle_value, default="auto",
                     help="with one-call steps: how long to wait after the input before the screenshot. auto (the "
-                         "default) waits by input: a click or Return at least 300 ms, other input 50 ms after the "
-                         "screen's answer stops changing (300 ms when nothing changes), at most 1 s; a number is a "
-                         "fixed wait in milliseconds (0 to 10000)")
+                         "default) waits by input: moves, scrolls, typing and plain keys 50 ms after the screen's "
+                         "answer stops changing (300 ms when nothing changes), anything else (clicks, Return) at "
+                         "least 300 ms, at most 1 s; a number is a fixed wait in milliseconds (0 to 10000)")
     ap.add_argument("--settle-ms", dest="settle", type=settle_value, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     fmt = ap.add_mutually_exclusive_group()
     fmt.add_argument("--jpeg", type=int, metavar="Q", default=75,

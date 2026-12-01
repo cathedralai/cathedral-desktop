@@ -130,8 +130,9 @@ x step --settle abc >/dev/null 2>&1; [ $? = 2 ] && ok "step refuses a bad --sett
 #   draw.py SECONDS        repaints every 10 ms (the screen never goes quiet)
 #   react.py DELAY_MS SEC  turns magenta, then cyan, DELAY_MS after each pointer move
 #   ui.py SECONDS          a button (not managed by the window manager, so it stays at 700,450 and keeps the
-#                          keyboard): a press turns it yellow at once and magenta 200 ms later, as a link
-#                          shows :active and then its page; a key or a pointer move repaints it at once
+#                          keyboard): a press turns it olive, a release yellow, both at once, and the page
+#                          (magenta) comes 200 ms after the release, as a link shows :active, fires on
+#                          release and paints its page after the network; a key or a move repaints at once
 docker exec -i "$cid" sh -c 'cat > /tmp/xlib.py' <<'PY'
 import ctypes
 x = ctypes.CDLL("libX11.so.6")
@@ -209,7 +210,7 @@ docker exec -i "$cid" sh -c 'cat > /tmp/ui.py' <<'PY'
 import ctypes, select, sys, time
 sys.path.insert(0, "/tmp")
 from xlib import x, d, window, fill
-w = window(mask=1 | 4 | 64, override=True)  # KeyPress, ButtonPress, PointerMotion
+w = window(mask=1 | 4 | 8 | 64, override=True)  # KeyPress, ButtonPress, ButtonRelease, PointerMotion
 x.XSetInputFocus(d, w, 2, 0)  # RevertToParent, CurrentTime
 x.XFlush(d)
 ev, fd = ctypes.create_string_buffer(192), x.XConnectionNumber(d)
@@ -218,7 +219,9 @@ while time.monotonic() < end:
     while x.XPending(d) > 0:
         x.XNextEvent(d, ev)
         kind = ctypes.c_int.from_buffer(ev).value
-        if kind == 4:  # ButtonPress: :active at once, the page 200 ms later
+        if kind == 4:  # ButtonPress: :active at once
+            fill(w, 0x808000)
+        elif kind == 5:  # ButtonRelease: the click fires, repaints at once, its page 200 ms later
             fill(w, 0xFFFF00)
             page = time.monotonic() + 0.2
         elif kind in (2, 6):  # KeyPress, MotionNotify: answered at once
@@ -256,10 +259,13 @@ x step --settle auto --jpeg 60 --scale 50 -- mousemove 333 244 2>/dev/null | tr 
 am="$(head -c 2 /tmp/smoke-auto.jpg | od -An -tx1 | tr -d ' \n')"; loc="$(x env DISPLAY=:1 xdotool getmouselocation 2>/dev/null)"
 case "$loc" in *"x:333 y:244"*) alok=1 ;; *) alok=0 ;; esac
 if [ "$am" = ffd8 ] && [ "$alok" = 1 ]; then ok "step --settle auto did the input and returned a JPEG"; else bad "step --settle auto: magic=$am pointer=$loc"; fi
+nw="$(x bash -c 's=$(date +%s%N); step --settle auto -- >/dev/null 2>/tmp/nw.err; echo "rc=$? ms=$(( ($(date +%s%N) - s) / 1000000 ))"; cat /tmp/nw.err' 2>&1)"
+case "$nw" in "rc=0 "*) [ -z "$(echo "$nw" | sed 1d)" ] && nwok=1 || nwok=0 ;; *) nwok=0 ;; esac
+if [ "$nwok" = 1 ]; then ok "step --settle auto with no input does not wait ($(echo "$nw" | head -1))"; else bad "step --settle auto with no input: $nw"; fi
 out="$(x step --settle auto -- no-such-xdotool-command 2>/dev/null)"; rc=$?
 if [ "$rc" = 3 ] && [ -z "$out" ]; then ok "step --settle auto prints no screenshot when the input fails (exit 3)"; else bad "step --settle auto with a bad input: exit $rc, ${#out} bytes printed"; fi
-# A press whose page comes late: the button turns yellow at once (:active) and magenta 200 ms later. The
-# fixed 300 ms wait catches the page, so auto must too: it must not stop at the yellow.
+# A click whose page comes late: the button repaints at once (press and release) and turns magenta 200 ms
+# after the release. The fixed 300 ms wait catches the page, so auto must too: not stop at the repaint.
 pr="$(x bash -c 'export DISPLAY=:1; python3 -IS /tmp/ui.py 4 & sleep 1
   shot >/dev/null 2>&1; magick /work/screen.png -format %c histogram:info:- | grep -qi "#FF00FF" && echo "magenta-before"
   step --settle auto -- mousemove 860 550 click --delay 0 1 2>/tmp/step.err | tr -d "\n" | base64 -d > /tmp/press.png
@@ -272,17 +278,30 @@ case "$pr" in *rule=press*) prl=1 ;; *) prl=0 ;; esac
 if [ "$pb" = 0 ] && [ "$pa" = 1 ] && [ "$prl" = 1 ] && [ "${pms:-0}" -ge 300 ]; then
   ok "step --settle auto waits past an instant :active repaint for a page 200 ms after a click ($(echo "$pr" | grep settle_ms))"
 else bad "step --settle auto returned before the page after a click: $(echo "$pr" | tr '\n' ' ')"; fi
-# Medians against the old fixed wait, by kind of input: a click on the button (press rule), a key and a
-# pointer move it answers at once (fast rule), and a move nothing answers (fast rule, floor).
+# The same with the release as its own step (the agent sends left_mouse_up alone; links fire on release).
+up="$(x bash -c 'export DISPLAY=:1; python3 -IS /tmp/ui.py 4 & sleep 1
+  xdotool mousemove 860 550 mousedown 1; sleep 0.3
+  shot >/dev/null 2>&1; magick /work/screen.png -format %c histogram:info:- | grep -qi "#FF00FF" && echo "magenta-before"
+  step --settle auto -- mouseup 1 2>/tmp/step.err | tr -d "\n" | base64 -d > /tmp/up.png
+  cat /tmp/step.err
+  magick /tmp/up.png -format %c histogram:info:- | grep -qi "#FF00FF" && echo "magenta-after"; wait' 2>&1)"
+ums="$(echo "$up" | sed -n 's/.*settle_ms=\([0-9]*\).*/\1/p' | head -1)"
+case "$up" in *magenta-before*) ub=1 ;; *) ub=0 ;; esac
+case "$up" in *magenta-after*) ua=1 ;; *) ua=0 ;; esac
+case "$up" in *rule=press*) url=1 ;; *) url=0 ;; esac
+if [ "$ub" = 0 ] && [ "$ua" = 1 ] && [ "$url" = 1 ] && [ "${ums:-0}" -ge 300 ]; then
+  ok "step --settle auto waits for a page 200 ms after a mouseup step ($(echo "$up" | grep settle_ms))"
+else bad "step --settle auto returned before the page after a mouseup step: $(echo "$up" | tr '\n' ' ')"; fi
+# Medians against the old fixed wait, by kind of input: a click on the button (press rule), a key and typed
+# text it answers at once (fast rule), and a move nothing answers (fast rule, floor).
 x bash -c 'export DISPLAY=:1; setsid python3 -IS /tmp/ui.py 120 >/dev/null 2>&1 < /dev/null & sleep 1'
 pair() { echo "auto $(med step --settle auto --jpeg 60 --scale 50 -- "$@") ms, 300 $(med step --settle 300 --jpeg 60 --scale 50 -- "$@") ms"; }
 m_click="$(pair mousemove 860 550 click --delay 0 1)"
 m_key="$(pair key a)"
-m_move="$(pair mousemove_relative 1 0)"
+m_type="$(pair type --delay 12 -- ab)"
 x pkill -f /tmp/ui.py >/dev/null 2>&1; sleep 0.5
 m_idle="$(pair mousemove_relative 1 0)"
-rules="$(x bash -c 'export DISPLAY=:1; step --settle auto -- key a 2>&1 >/dev/null; step --settle auto -- mousemove 860 550 click --delay 0 1 2>&1 >/dev/null' | grep -o 'rule=[a-z]*' | tr '\n' ' ')"
-echo "info median of 15, in the room, $SERVER under $RUNTIME: click $m_click; key $m_key; move $m_move; idle (nothing answers) $m_idle. Rules seen for key, click: $rules"
+echo "info median of 15, in the room, $SERVER under $RUNTIME: click $m_click; key $m_key; type $m_type; idle (nothing answers) $m_idle"
 two() { x bash -c 'for i in $(seq 15); do s=$(date +%s%N); env DISPLAY=:1 xdotool mousemove 200 300 click 1 >/dev/null 2>&1; shot --jpeg 60 --scale 50 >/dev/null 2>&1; e=$(date +%s%N); echo $(( (e-s)/1000000 )); done | sort -n | sed -n 8p'; }
 echo "info median of 15, in the room, $SERVER under $RUNTIME: click then screenshot as two commands $(two) ms; step --settle 0 (one command) $(med step --settle 0 --jpeg 60 --scale 50 -- mousemove 200 300 click 1) ms. Through the API each command is also one exec round trip, which this does not measure"
 # Asking for the other display server on a running desktop must refuse and leave everything as it was.
