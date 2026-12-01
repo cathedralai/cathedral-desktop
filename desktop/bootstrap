@@ -27,7 +27,7 @@ if [ "$need" = 1 ]; then
   else
     cf_url="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb"
   fi
-  curl -fsSL -o /tmp/cloudflared.deb "$cf_url"
+  curl -fsSL --retry 4 --retry-all-errors --retry-delay 5 -o /tmp/cloudflared.deb "$cf_url"
   if [ -n "${CLOUDFLARED_SHA256:-}" ]; then
     echo "${CLOUDFLARED_SHA256}  /tmp/cloudflared.deb" | sha256sum -c - >/dev/null
   fi
@@ -35,12 +35,14 @@ if [ "$need" = 1 ]; then
   apt-get clean
   : > /tmp/cloudflared.deb
 fi
+# GitHub release downloads fail now and then with odd statuses (HTTP 618 twice on 1 Dec 2026, failing
+# the kasm image job); both downloads retry, and the sha256 checks below still guard the bytes.
 # Optional, for `desktop-up --server kasm`: KasmVNC, only when the build names a version (the Dockerfile
 # pins KASMVNC_VERSION and KASMVNC_SHA256). A stock room bootstrap does not install it.
 if [ -n "${KASMVNC_VERSION:-}" ] && ! command -v Xkasmvnc >/dev/null; then
   APT="apt-get -qq -o DPkg::Lock::Timeout=300"
   [ -n "$(ls /var/lib/apt/lists 2>/dev/null)" ] || $APT update
-  curl -fsSL -o /tmp/kasmvnc.deb "https://github.com/kasmtech/KasmVNC/releases/download/v${KASMVNC_VERSION}/kasmvncserver_debian_trixie_${KASMVNC_VERSION}_amd64.deb"
+  curl -fsSL --retry 4 --retry-all-errors --retry-delay 5 -o /tmp/kasmvnc.deb "https://github.com/kasmtech/KasmVNC/releases/download/v${KASMVNC_VERSION}/kasmvncserver_debian_trixie_${KASMVNC_VERSION}_amd64.deb"
   if [ -n "${KASMVNC_SHA256:-}" ]; then
     echo "${KASMVNC_SHA256}  /tmp/kasmvnc.deb" | sha256sum -c - >/dev/null
   fi
