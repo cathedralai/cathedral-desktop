@@ -89,6 +89,19 @@ wp --wallpaper cathedral
 x grep -q 'label="Cathedral"' /root/.config/openbox/menu.xml && ok "cathedral wallpaper restores the branded menu title" || bad "menu title not restored"
 b="$(bg)"; n="${b%% *}"
 if [ "${n:-0}" -gt 50 ] 2>/dev/null; then ok "cathedral wallpaper is back ($n colours)"; else bad "cathedral wallpaper not back: reads '$b'"; fi
+# Compositor (--compositor): off unless asked for, kept like the wallpaper, and stoppable live.
+picom_up() { x pgrep -x picom >/dev/null 2>&1; }
+if x test -e /work/desktop-compositor; then bad "a compositor choice was saved without being asked"; else ok "no compositor choice is saved until one is made"; fi
+picom_up && bad "picom runs on a fresh desktop" || ok "no compositor by default"
+wp --compositor picom; sleep 0.5
+picom_up && ok "--compositor picom starts picom" || bad "--compositor picom did not start picom"
+wp; sleep 0.3
+picom_up && ok "the saved compositor survives a plain desktop-up" || bad "the saved compositor was lost"
+b="$(bg)"; n="${b%% *}"
+if [ "${n:-0}" -gt 50 ] 2>/dev/null; then ok "the wallpaper shows under picom ($n colours)"; else bad "wallpaper under picom reads '$b'"; fi
+wp --compositor none; sleep 0.3
+picom_up && bad "--compositor none left picom running" || ok "--compositor none stops picom"
+x desktop-up --server "$SERVER" --room smoke --compositor fancy >/dev/null 2>&1; [ $? = 2 ] && ok "desktop-up refuses an unknown compositor" || bad "desktop-up accepted --compositor fancy"
 # Screenshot options for agents (shot --jpeg / --scale / --region), and what one step of an agent loop costs
 # inside the room. The times are information, not a pass mark: a shared CI runner is too noisy to gate on.
 # They leave out the API hop a real customer call adds.
