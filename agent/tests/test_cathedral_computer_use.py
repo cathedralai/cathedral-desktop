@@ -17,14 +17,36 @@ PNG = base64.b64encode(
 ).decode()
 
 
+def png_header(w, h):
+    """The start of a PNG: signature and IHDR. The agent reads only this."""
+    return base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\x0dIHDR" + w.to_bytes(4, "big") + h.to_bytes(4, "big")
+                            + b"\x08\x02\x00\x00\x00" + b"\x00" * 4).decode()
+
+
+def jpeg_header(w, h):
+    """SOI, an APP0 segment, then SOF0 with the size, as a real JPEG starts."""
+    app0 = b"\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+    sof0 = b"\xff\xc0\x00\x11\x08" + h.to_bytes(2, "big") + w.to_bytes(2, "big") + b"\x03" + b"\x01\x22\x00" * 3
+    return base64.b64encode(b"\xff\xd8" + app0 + sof0 + b"\xff\xd9").decode()
+
+
 class FakeRoom:
+    """Answers screenshots in the format and size the flags ask for, like the room's shot."""
+    desktop = (1280, 800)
+
     def __init__(self, sandbox_id):
         self.id = sandbox_id
         self.receipts = []
 
+    def image(self):
+        args = getattr(self, "shot_args", [])
+        scale = int(args[args.index("--scale") + 1]) if "--scale" in args else 100
+        w, h = (int(v * scale / 100 + 0.5) for v in self.desktop)
+        return jpeg_header(w, h) if "--jpeg" in args else png_header(w, h)
+
     def screenshot(self):
         self.receipts.append({"request_id": f"shot-{len(self.receipts)}", "argv": ["shot"], "rc": 0})
-        return PNG
+        return self.image()
 
     def xdo(self, *args):
         self.receipts.append({"request_id": f"action-{len(self.receipts)}", "argv": list(args), "rc": 0})
@@ -33,7 +55,7 @@ class FakeRoom:
     def step(self, *args):
         self.receipts.append({"request_id": f"step-{len(self.receipts)}", "argv": list(args), "rc": 0,
                               "settle_ms": getattr(self, "settle_ms", None)})
-        return PNG
+        return self.image()
 
 
 class AgentLoopStatusTests(unittest.TestCase):
@@ -384,8 +406,31 @@ class SmallScreenshotTests(unittest.TestCase):
         self.assertEqual(room.receipts[1]["argv"], ["mousemove", 12, 34, "click", "--delay", 0, 1])
 
     def test_other_display_sizes_set_the_screenshot_size(self):
-        _, sent, _ = self.run_with(["--display", "1920x1080", "--scale", "50"])
+        with patch.object(FakeRoom, "desktop", (1920, 1080)):
+            _, sent, _ = self.run_with(["--display", "1920x1080", "--scale", "50"])
         self.assertIn("Screenshots are 960x540 pixels", sent[0]["system"])
+
+    def test_the_model_is_told_the_real_screenshot_size(self):
+        """A desktop started with another --res: the prompt follows the screenshot, not --display."""
+        with patch.object(FakeRoom, "desktop", (1920, 1080)):
+            _, sent, _ = self.run_with([])
+        self.assertIn("Screenshots are 1536x864 pixels", sent[0]["system"])
+
+    def test_an_old_image_that_ignores_jpeg_fails_clearly(self):
+        class OldShot(FakeRoom):
+            def image(self):
+                return png_header(1280, 800)  # shot before --jpeg/--scale: always a full PNG
+        args = ["cathedral_computer_use.py", "--sandbox", "r", "--task", "t", "--max-turns", "1", "--out", self.tmp.name]
+        client = types.SimpleNamespace(beta=types.SimpleNamespace(messages=types.SimpleNamespace(create=lambda **_: None)))
+        with patch.object(self.agent, "Room", OldShot), patch.object(self.agent.anthropic, "Anthropic", return_value=client, create=True), \
+                patch.object(sys, "argv", args):
+            with self.assertRaisesRegex(RuntimeError, "is png, not jpg.*--png --scale 100"):
+                self.agent.main()
+
+    def test_image_info_reads_png_and_jpeg_headers(self):
+        self.assertEqual(self.agent.image_info(base64.b64decode(png_header(1280, 800))), ("png", 1280, 800))
+        self.assertEqual(self.agent.image_info(base64.b64decode(jpeg_header(1024, 640))), ("jpeg", 1024, 640))
+        self.assertIsNone(self.agent.image_info(b"not an image"))
 
     def test_bad_values_are_refused(self):
         for extra in (["--scale", "0"], ["--scale", "101"], ["--png", "--jpeg", "70"], ["--display", "big"]):
