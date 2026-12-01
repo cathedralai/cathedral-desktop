@@ -127,9 +127,11 @@ x step --settle abc >/dev/null 2>&1; [ $? = 2 ] && ok "step refuses a bad --sett
 st="$(x bash -c 's=$(date +%s%N); settle --max 1000 --verbose 2>&1; echo "rc=$? ms=$(( ($(date +%s%N) - s) / 1000000 ))"' 2>/dev/null)"
 src="$(echo "$st" | sed -n 's/^rc=\([0-9]*\) ms=.*/\1/p')"; sms="$(echo "$st" | sed -n 's/^rc=[0-9]* ms=\([0-9]*\)$/\1/p')"
 if [ "$src" = 0 ] && [ -n "$sms" ] && [ "$sms" -lt 1200 ]; then ok "settle returns on an idle desktop in $sms ms ($(echo "$st" | head -1))"; else bad "settle on an idle desktop: $st"; fi
-# The positive control: while the background keeps changing, settle must wait to its cap, not return early.
-busy="$(x bash -c 'export DISPLAY=:1; (for i in $(seq 150); do xsetroot -solid "$(printf "#%02x2030" $((i * 7 % 256)))"; sleep 0.02; done) & sleep 0.1; settle --max 1000 --verbose 2>&1; kill $! 2>/dev/null; wait' 2>/dev/null)"
-case "$busy" in *"cap reached"*) ok "settle waits while the screen keeps changing ($busy)" ;; *) bad "settle on a changing screen said '$busy', want the cap" ;; esac
+# The positive control: while a window keeps drawing (ico animates without pause), settle must wait to
+# its cap, not return early. A window, not the root background: under the compositor the overlay covers
+# the root, so painting the root alone changes nothing on screen (an xsetroot loop showed exactly that).
+busy="$(x bash -c 'export DISPLAY=:1; ico >/dev/null 2>&1 & sleep 1; pgrep -x ico >/dev/null || echo "ico did not start"; settle --max 1000 --verbose 2>&1; kill $! 2>/dev/null; wait' 2>/dev/null)"
+case "$busy" in *"cap reached"*) ok "settle waits while a window keeps drawing ($busy)" ;; *) bad "settle while a window keeps drawing said '$busy', want the cap" ;; esac
 x settle --quiet abc >/dev/null 2>&1; [ $? = 2 ] && ok "settle refuses a bad flag" || bad "settle accepted a bad flag"
 x step --settle auto --jpeg 60 --scale 50 -- mousemove 333 244 2>/dev/null | tr -d '\n' | base64 -d > /tmp/smoke-auto.jpg 2>/dev/null
 am="$(head -c 2 /tmp/smoke-auto.jpg | od -An -tx1 | tr -d ' \n')"; loc="$(x env DISPLAY=:1 xdotool getmouselocation 2>/dev/null)"

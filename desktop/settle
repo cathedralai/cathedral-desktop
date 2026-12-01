@@ -54,6 +54,7 @@ def main(argv):
     x11.XPending.argtypes = [ctypes.c_void_p]
     x11.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     x11.XFlush.argtypes = [ctypes.c_void_p]
+    x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
     x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
     xdamage.XDamageQueryExtension.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
     xdamage.XDamageCreate.restype = ctypes.c_ulong
@@ -71,9 +72,15 @@ def main(argv):
     # after each event empties it again, so the server sends one event per burst, not per rectangle.
     # Damage on the root window covers everything drawn on screen, child windows and compositor alike.
     damage = xdamage.XDamageCreate(dpy, x11.XDefaultRootWindow(dpy), 3)
+    # The server reports a new damage object's whole window as damaged once. That is not a change on
+    # screen, so take that event and empty the region before the clock starts.
+    event = ctypes.create_string_buffer(192)  # sizeof(XEvent) on 64-bit Linux
+    x11.XSync(dpy, 0)
+    while x11.XPending(dpy) > 0:
+        x11.XNextEvent(dpy, event)
+    xdamage.XDamageSubtract(dpy, damage, 0, 0)
     x11.XFlush(dpy)
     fd = x11.XConnectionNumber(dpy)
-    event = ctypes.create_string_buffer(192)  # sizeof(XEvent) on 64-bit Linux
     start = last = time.monotonic()
     events = 0
     outcome = "cap reached"
