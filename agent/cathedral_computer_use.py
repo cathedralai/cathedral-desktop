@@ -50,6 +50,25 @@ SCROLL_BUTTONS = {"up": 4, "down": 5, "left": 6, "right": 7}
 FUSABLE = set(BUTTONS) | {"left_click_drag", "mouse_move", "left_mouse_down", "left_mouse_up", "scroll", "type", "key"}
 
 
+class ExecError(RuntimeError):
+    """An exec that exited non-zero; rc is its exit code."""
+
+    def __init__(self, rc: int, detail: str):
+        super().__init__(f"exec rc={rc}: {detail}")
+        self.rc = rc
+
+
+UNKNOWN_INPUT = "the last action may or may not have happened; check the screen before repeating it"
+
+
+class InputMayHaveHappened(Exception):
+    """A step failed after its input may have been sent. b64 is a fresh screenshot taken after it."""
+
+    def __init__(self, b64: str, cause: Exception):
+        super().__init__(f"{UNKNOWN_INPUT} ({cause})")
+        self.b64 = b64
+
+
 class Room:
     """A sealed sandbox reached only through ctcli; log exec request IDs for later receipt checks."""
 
@@ -66,7 +85,7 @@ class Room:
         m = re.search(r"exec request id: (\S+)", p.stderr)
         self.receipts.append({"request_id": m.group(1) if m else None, "argv": [str(a) for a in argv], "rc": p.returncode})
         if p.returncode != 0:
-            raise RuntimeError(f"exec rc={p.returncode}: {p.stderr.strip()[-300:]}")
+            raise ExecError(p.returncode, p.stderr.strip()[-300:])
         if not m:
             raise RuntimeError("ctcli returned success without an exec request id")
         return p.stdout
@@ -80,17 +99,25 @@ class Room:
 
     def step(self, *args) -> str:
         """One xdotool call, then the screen once it has settled: the input and the base64 PNG in one
-        receipted exec (the room's `step`). A failed input exits non-zero and prints no screenshot."""
+        receipted exec (the room's `step`). step prints an image only when it exits 0. Exit 2 is a
+        usage error before any input; any other failure may come after the input was sent, so this
+        never repeats it: it waits 300 ms, takes a fresh screenshot and raises InputMayHaveHappened."""
         try:
-            return self.exec(["step", "--settle", self.settle, *self.shot_args, "--", *args]).strip()
-        except RuntimeError as e:
-            # A desktop image older than `step --settle auto` refuses the flag before it runs the input
-            # (step checks its flags first), so retrying with the old fixed wait cannot repeat an input.
-            if self.settle != "auto" or "--settle must be" not in str(e):
+            try:
+                return self.exec(["step", "--settle", self.settle, *self.shot_args, "--", *args]).strip()
+            except ExecError as e:
+                # A desktop image older than `step --settle auto` refuses the flag before it runs the
+                # input (step checks its flags first), so retrying with the fixed wait cannot repeat it.
+                if self.settle != "auto" or "--settle must be" not in str(e):
+                    raise
+                print("room's step has no --settle auto; using a fixed 300 ms wait", file=sys.stderr)
+                self.settle = "300"
+                return self.exec(["step", "--settle", self.settle, *self.shot_args, "--", *args]).strip()
+        except ExecError as e:
+            if e.rc == 2:
                 raise
-            print("room's step has no --settle auto; using a fixed 300 ms wait", file=sys.stderr)
-            self.settle = "300"
-            return self.exec(["step", "--settle", self.settle, *self.shot_args, "--", *args]).strip()
+            time.sleep(0.3)
+            raise InputMayHaveHappened(self.screenshot(), e) from e
 
 
 def to_desktop(room, v) -> int:
@@ -311,6 +338,12 @@ def main() -> int:
                     new_receipts = room.receipts[prior_receipts:]
                     request_ids = [entry["request_id"] for entry in new_receipts]
                     print(f"[turn {turn}] {tu.name} {json.dumps(inp)}  exec requests {request_ids}")
+                    write_log()
+                except InputMayHaveHappened as e:  # show the model the screen, stop the batch
+                    failed = True
+                    results.append({**base, "content": [{"type": "text", "text": UNKNOWN_INPUT},
+                                                        image_block(keep(e.b64), media_type)]})
+                    print(f"[turn {turn}] {tu.name} {json.dumps(inp)}: {e}", file=sys.stderr)
                     write_log()
                 except Exception as e:  # report to the model, stop the batch
                     failed = True
