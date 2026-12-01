@@ -42,7 +42,7 @@ fi
 
 log "cathedral-desktop files"
 install -m 755 "$WORK/boxd" "$R/usr/local/bin/boxd"
-install -m 755 "$TOP/desktop/desktop-up" "$TOP/desktop/shot" "$TOP/desktop/step" "$TOP/desktop/browser" "$R/usr/local/bin/"
+install -m 755 "$TOP/desktop/desktop-up" "$TOP/desktop/shot" "$TOP/desktop/step" "$TOP/desktop/settle" "$TOP/desktop/browser" "$R/usr/local/bin/"
 mkdir -p "$R/opt/desktop/web" "$R/usr/share/themes/Cathedral/openbox-3" "$R/etc/boxd"
 install -m 644 "$TOP/desktop/theme/openbox-themerc" "$R/usr/share/themes/Cathedral/openbox-3/themerc"
 install -m 644 "$TOP/desktop/theme/tint2rc" "$TOP/desktop/theme/picom.conf" "$TOP/desktop/theme/terminalrc" "$TOP/desktop/theme/gtk-settings.ini" "$R/opt/desktop/"
