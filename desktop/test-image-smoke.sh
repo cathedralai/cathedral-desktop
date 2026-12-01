@@ -280,6 +280,13 @@ case "$nw" in "rc=0 "*) [ -z "$(echo "$nw" | sed 1d)" ] && nwok=1 || nwok=0 ;; *
 if [ "$nwok" = 1 ]; then ok "step --settle auto with no input does not wait ($(echo "$nw" | head -1))"; else bad "step --settle auto with no input: $nw"; fi
 out="$(x step --settle auto -- no-such-xdotool-command 2>/dev/null)"; rc=$?
 if [ "$rc" = 4 ] && [ -z "$out" ]; then ok "step --settle auto prints no screenshot when the input fails (exit 4)"; else bad "step --settle auto with a bad input: exit $rc, ${#out} bytes printed"; fi
+# A capture that fails must fail the call and print nothing, never an earlier screenshot: scrot and
+# import that always fail, after a good shot has left /work/screen.png behind. step has sent its input
+# by then, so it exits 4.
+cap="$(x bash -c 'shot >/dev/null 2>&1; mkdir -p /tmp/nocap; for t in scrot import; do printf "#!/bin/sh\nexit 1\n" > /tmp/nocap/$t; chmod +x /tmp/nocap/$t; done
+  PATH=/tmp/nocap:$PATH shot --b64 >/tmp/cap.out 2>/dev/null; echo "shot rc=$? bytes=$(wc -c < /tmp/cap.out)"
+  PATH=/tmp/nocap:$PATH step --settle 0 -- mousemove_relative 1 0 >/tmp/cap.out 2>/dev/null; echo "step rc=$? bytes=$(wc -c < /tmp/cap.out)"' 2>&1 | tr '\n' ' ')"
+case "$cap" in "shot rc=1 bytes=0 step rc=4 bytes=0 ") ok "a failed capture prints no image ($cap)" ;; *) bad "a failed capture: $cap" ;; esac
 # Exit 3 only when nothing can have been sent: here xdotool (and settle) cannot be found at all.
 ns="$(x bash -c 'p=$(command -v step); for s in auto 300; do PATH=/nonexistent "$p" --settle $s -- key a >/tmp/ns.out 2>/dev/null; echo "$s rc=$? bytes=$(wc -c < /tmp/ns.out)"; done' 2>&1 | tr '\n' ' ')"
 case "$ns" in "auto rc=3 bytes=0 300 rc=3 bytes=0 ") ok "step exits 3 with no image when xdotool cannot start ($ns)" ;; *) bad "step when xdotool cannot start: $ns" ;; esac
