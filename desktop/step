@@ -4,10 +4,11 @@
 # Usage: step [--settle MS|auto] [--jpeg [Q]] [--scale PCT] [--region X,Y,W,H] -- <xdotool arguments>
 #        step [flags]        no input, just the screenshot
 # --settle MS sleeps that long after the input (default 150). --settle auto runs the input through the
-# room's `settle`: it baselines the screen before the input, then returns 50 ms after the screen's answer
-# stops changing; with no change at all it waits 300 ms (the old fixed wait), and never more than 1 s.
-# With auto, one line on stderr says how long it waited: step: settle_ms=N damage_events=M result=R.
-# stdout stays the image only.
+# room's `settle`, which baselines the screen before the input and waits by the kind of input: a press
+# (button 1 to 3, Return) never less than 300 ms, the old fixed wait, since its answer can come late;
+# other input 50 ms after the screen's answer stops changing, or 300 ms with no change. At most 1 s.
+# With auto, one line on stderr says how it waited (settle_ms, damage_events, first_burst_ms,
+# last_burst_ms, rule, result). stdout stays the image only.
 # Prints the screenshot base64 on stdout, as shot --b64 does. The screenshot flags are shot's.
 # Exit 2 for a bad flag, 3 when the input failed (nothing is printed, so a caller never reads a
 # screenshot as proof of an action that did not happen).

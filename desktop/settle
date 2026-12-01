@@ -5,13 +5,21 @@
 #   1. Baseline: start watching X DAMAGE and empty it before the input, so drawing left over from before
 #      the click is never taken for its answer.
 #   2. Run the input.
-#   3. Once the screen has changed after the baseline, return when it has been quiet for --quiet ms.
-#      If it does not change at all, wait the --floor (the old fixed 300 ms), because many answers come
-#      late: a link repaints only after the network. Never longer than --max.
+#   3. Wait by the kind of input (the rule):
+#      press  a button press (click, mousedown or mouseup of button 1, 2 or 3), Return or KP_Enter, typed
+#             text with a newline, or any input this cannot read: these start things that answer late
+#             (a link paints its new page after the network, often after an instant :active or focus
+#             repaint), so never return before --floor: at max(input end + floor, last change + quiet).
+#      fast   everything else (moves, scroll buttons 4 to 7, other keys, typing): once the screen has
+#             changed after the baseline, return when it has been quiet for --quiet; with no change at
+#             all, wait the --floor.
+#      Both never longer than --max. The fixed 300 ms wait they replace is the floor, so no input
+#      returns sooner than it did unless the screen showed its answer first, and a press never does.
 #
 # Usage: settle [--quiet MS] [--floor MS] [--max MS] [--report] [--verbose] [-- COMMAND ARGS...]
-#        defaults 50, 300, 1000. Without a command it times from its own start.
-# --report prints one line on stderr: settle_ms=N damage_events=M result=quiet|floor|cap
+#        defaults 50, 300, 1000. Without a command it times from its own start, with the fast rule.
+# --report prints one line on stderr: settle_ms=N damage_events=M first_burst_ms=F last_burst_ms=L
+#          rule=press|fast result=quiet|floor|cap (F and L are "-" when the screen did not change).
 # Exit 0 done, 2 bad flag, 3 the command ran and failed, 4 nothing ran (no display, no DAMAGE, no
 # library), 5 the command ran but the wait failed. 4 and 5 tell a caller whether the input happened.
 # Standard library only (ctypes on libX11 and libXdamage, which x11vnc and chromium already pull in),
@@ -56,6 +64,50 @@ def parse(argv):
             die("unknown argument " + a, 2)
         i += 1
     return opts, flags, []
+
+
+COMMANDS = {"click", "mousedown", "mouseup", "mousemove", "mousemove_relative", "key", "keydown", "keyup",
+            "type", "sleep", "getmouselocation"}
+TAKES_VALUE = {"--repeat", "--delay", "--window"}
+
+
+def rule_for(cmd):
+    """press or fast for an input; anything not plainly fast is press, so no input waits less than the
+    fixed 300 ms did unless it is known not to start something that answers late."""
+    if not cmd:
+        return "fast"
+    if os.path.basename(cmd[0]) != "xdotool":
+        return "press"
+    a, i, press = cmd[1:], 0, False
+
+    def options(i, stop_at_dashes=False):
+        while i < len(a) and a[i].startswith("--") and not (stop_at_dashes and a[i] == "--"):
+            i += 2 if a[i] in TAKES_VALUE else 1
+        return i
+
+    while i < len(a):
+        t = a[i]
+        i += 1
+        if t in ("click", "mousedown", "mouseup"):
+            i = options(i)
+            if i < len(a):
+                press |= a[i] in ("1", "2", "3")
+                i += 1
+        elif t in ("key", "keydown", "keyup"):
+            i = options(i, stop_at_dashes=True)
+            if i < len(a) and a[i] == "--":
+                i += 1
+            while i < len(a) and a[i] not in COMMANDS:
+                press |= a[i].split("+")[-1] in ("Return", "KP_Enter")
+                i += 1
+        elif t == "type":  # takes every argument after it as text
+            press |= any("\n" in v or "\r" in v for v in a[i:])
+            break
+        elif t in COMMANDS or t.startswith("-") or t.lstrip("-").isdigit():
+            continue  # moves, sleeps and their numbers and options
+        else:
+            return "press"  # not something this reads
+    return "press" if press else "fast"
 
 
 def run(cmd):
@@ -131,6 +183,7 @@ def main(argv):
     x11.XSync(dpy, 0)
     drain()
 
+    rule = rule_for(cmd)
     if cmd:
         rc = run(cmd)
         if rc != 0:
@@ -139,25 +192,33 @@ def main(argv):
 
     fd = x11.XConnectionNumber(dpy)
     start = time.monotonic()
-    last = None  # time of the latest damage seen after the baseline
+    first = last = None  # times of the first and latest damage seen after the baseline
     events = 0
     while True:
         if drain():
             events += 1
             last = time.monotonic()
+            first = first or last
         now = time.monotonic()
         if now - start >= cap:
             result = "cap"
             break
-        due = last + quiet if last is not None else start + floor
+        if last is None:
+            due = start + floor
+        elif rule == "press":  # changes never shorten a press below the floor
+            due = max(start + floor, last + quiet)
+        else:
+            due = last + quiet
         if now >= due:
-            result = "quiet" if last is not None else "floor"
+            result = "floor" if last is None or due == start + floor else "quiet"
             break
         if x11.XPending(dpy) == 0:
             select.select([fd], [], [], min(due, start + cap) - now)
     ms = int((time.monotonic() - start) * 1000)
     if flags["--report"] or flags["--verbose"]:
-        sys.stderr.write("settle_ms=%d damage_events=%d result=%s\n" % (ms, events, result))
+        rel = lambda t: "-" if t is None else str(int((t - start) * 1000))
+        sys.stderr.write("settle_ms=%d damage_events=%d first_burst_ms=%s last_burst_ms=%s rule=%s result=%s\n"
+                         % (ms, events, rel(first), rel(last), rule, result))
     x11.XCloseDisplay(dpy)
     return 0
 

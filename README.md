@@ -49,9 +49,10 @@ uv venv .venv && uv pip install --python .venv/bin/python anthropic
 ```
 
 Each step is one exec by default: the last input of a turn runs through the room's `step`, which
-returns the screenshot in the same exec. `--settle auto` (the default) returns 50 ms after the screen's
-answer to the input stops changing, waits 300 ms when nothing changes, and never more than 1 s;
-`--settle MS` (or the old `--settle-ms MS`) is a fixed wait instead.
+returns the screenshot in the same exec. `--settle auto` (the default) waits by the kind of input: a
+click or Return at least 300 ms (its answer can come late), other input 50 ms after the screen's answer
+stops changing (300 ms when nothing changes), never more than 1 s; `--settle MS` (or the old
+`--settle-ms MS`) is a fixed wait instead.
 `--no-one-call-steps` sends the input and the screenshot as two execs, for an image without `step`.
 Screenshots go to the model as JPEG at quality 75, scaled to 80 percent (1024x640 of a 1280x800
 desktop). The model clicks in screenshot pixels and the agent maps each coordinate back to the desktop.

@@ -123,11 +123,15 @@ out="$(x step -- no-such-xdotool-command 2>/dev/null)"; rc=$?
 if [ "$rc" = 3 ] && [ -z "$out" ]; then ok "step prints no screenshot when the input fails (exit 3)"; else bad "step with a bad input: exit $rc, ${#out} bytes printed"; fi
 x step --settle abc >/dev/null 2>&1; [ $? = 2 ] && ok "step refuses a bad --settle" || bad "step accepted a bad --settle"
 # settle: what `step --settle auto` runs the input through. It baselines the screen before the input,
-# returns 50 ms after the screen's answer stops changing, waits the 300 ms floor when nothing changes, and
-# never more than 1 s. Times are taken inside the room, so docker exec start-up is not counted.
-# Two small X clients the checks below run in the room (python3 and libX11 are in the image):
-#   draw.py SECONDS        a window that repaints every 10 ms (the screen never goes quiet)
-#   react.py DELAY_MS SEC  a grey window that turns magenta, then cyan, DELAY_MS after each pointer move
+# then waits by rule: a press (buttons 1 to 3, Return) never returns before 300 ms; other input returns 50 ms
+# after the screen's answer stops changing, or at 300 ms with no change; never more than 1 s. Times are taken
+# inside the room, so docker exec start-up is not counted. Small X clients the checks run in the room
+# (python3 and libX11 are in the image), each with a grey 320x200 window at 700,450:
+#   draw.py SECONDS        repaints every 10 ms (the screen never goes quiet)
+#   react.py DELAY_MS SEC  turns magenta, then cyan, DELAY_MS after each pointer move
+#   ui.py SECONDS          a button (not managed by the window manager, so it stays at 700,450 and keeps the
+#                          keyboard): a press turns it yellow at once and magenta 200 ms later, as a link
+#                          shows :active and then its page; a key or a pointer move repaints it at once
 docker exec -i "$cid" sh -c 'cat > /tmp/xlib.py' <<'PY'
 import ctypes
 x = ctypes.CDLL("libX11.so.6")
@@ -140,16 +144,32 @@ x.XMapRaised.argtypes = [P, U]
 x.XDefaultGC.restype, x.XDefaultGC.argtypes = P, [P, I]
 x.XSetForeground.argtypes = [P, P, U]
 x.XFillRectangle.argtypes = [P, U, P, I, I, ctypes.c_uint, ctypes.c_uint]
-x.XFlush.argtypes = [P]
+for f in ("XFlush", "XPending", "XConnectionNumber"):
+    getattr(x, f).argtypes = [P]
+x.XNextEvent.argtypes = [P, P]
+x.XSelectInput.argtypes = [P, U, ctypes.c_long]
+x.XSetInputFocus.argtypes = [P, U, I, U]
 R = ctypes.POINTER(U); N = ctypes.POINTER(I)
 x.XQueryPointer.argtypes = [P, U, R, R, N, N, N, N, ctypes.POINTER(ctypes.c_uint)]
+class Attrs(ctypes.Structure):  # XSetWindowAttributes
+    _fields_ = [("background_pixmap", U), ("background_pixel", U), ("border_pixmap", U), ("border_pixel", U),
+                ("bit_gravity", I), ("win_gravity", I), ("backing_store", I), ("backing_planes", U),
+                ("backing_pixel", U), ("save_under", I), ("event_mask", ctypes.c_long),
+                ("do_not_propagate_mask", ctypes.c_long), ("override_redirect", I), ("colormap", U), ("cursor", U)]
+x.XChangeWindowAttributes.argtypes = [P, U, U, ctypes.POINTER(Attrs)]
 d = x.XOpenDisplay(b":1")
 root = x.XDefaultRootWindow(d)
-w = x.XCreateSimpleWindow(d, root, 700, 450, 320, 200, 0, 0, 0x808080)
-x.XMapRaised(d, w)
-x.XFlush(d)
 gc = x.XDefaultGC(d, 0)
-def fill(colour):
+def window(mask=0, override=False):
+    w = x.XCreateSimpleWindow(d, root, 700, 450, 320, 200, 0, 0, 0x808080)
+    if override:
+        x.XChangeWindowAttributes(d, w, 1 << 9, ctypes.byref(Attrs(override_redirect=1)))  # CWOverrideRedirect
+    if mask:
+        x.XSelectInput(d, w, mask)
+    x.XMapRaised(d, w)
+    x.XFlush(d)
+    return w
+def fill(w, colour):
     x.XSetForeground(d, gc, colour)
     x.XFillRectangle(d, w, gc, 0, 0, 320, 200)
     x.XFlush(d)
@@ -161,17 +181,19 @@ PY
 docker exec -i "$cid" sh -c 'cat > /tmp/draw.py' <<'PY'
 import sys, time
 sys.path.insert(0, "/tmp")
-from xlib import fill
+from xlib import window, fill
+w = window()
 end, i = time.monotonic() + float(sys.argv[1]), 0
 while time.monotonic() < end:
-    fill((i * 0x0a0703) & 0xFFFFFF)
+    fill(w, (i * 0x0a0703) & 0xFFFFFF)
     i += 1
     time.sleep(0.01)
 PY
 docker exec -i "$cid" sh -c 'cat > /tmp/react.py' <<'PY'
 import sys, time
 sys.path.insert(0, "/tmp")
-from xlib import fill, pointer
+from xlib import window, fill, pointer
+w = window()
 delay, end = int(sys.argv[1]) / 1000.0, time.monotonic() + float(sys.argv[2])
 last, n = pointer(), 0
 while time.monotonic() < end:
@@ -179,9 +201,34 @@ while time.monotonic() < end:
     if p != last:
         last = p
         time.sleep(delay)
-        fill((0xFF00FF, 0x00FFFF)[n % 2])
+        fill(w, (0xFF00FF, 0x00FFFF)[n % 2])
         n += 1
     time.sleep(0.002)
+PY
+docker exec -i "$cid" sh -c 'cat > /tmp/ui.py' <<'PY'
+import ctypes, select, sys, time
+sys.path.insert(0, "/tmp")
+from xlib import x, d, window, fill
+w = window(mask=1 | 4 | 64, override=True)  # KeyPress, ButtonPress, PointerMotion
+x.XSetInputFocus(d, w, 2, 0)  # RevertToParent, CurrentTime
+x.XFlush(d)
+ev, fd = ctypes.create_string_buffer(192), x.XConnectionNumber(d)
+end, page, n = time.monotonic() + float(sys.argv[1]), None, 0
+while time.monotonic() < end:
+    while x.XPending(d) > 0:
+        x.XNextEvent(d, ev)
+        kind = ctypes.c_int.from_buffer(ev).value
+        if kind == 4:  # ButtonPress: :active at once, the page 200 ms later
+            fill(w, 0xFFFF00)
+            page = time.monotonic() + 0.2
+        elif kind in (2, 6):  # KeyPress, MotionNotify: answered at once
+            n += 1
+            fill(w, (0x00FF00, 0x0000FF)[n % 2])
+    if page is not None and time.monotonic() >= page:
+        fill(w, 0xFF00FF)
+        page = None
+    wake = min(end, page) if page is not None else end
+    select.select([fd], [], [], max(0.0, min(wake - time.monotonic(), 0.05)))
 PY
 st="$(x bash -c 's=$(date +%s%N); settle --verbose 2>&1; echo "rc=$? ms=$(( ($(date +%s%N) - s) / 1000000 ))"' 2>/dev/null)"
 src="$(echo "$st" | sed -n 's/^rc=\([0-9]*\) ms=.*/\1/p')"; sms="$(echo "$st" | sed -n 's/^rc=[0-9]* ms=\([0-9]*\)$/\1/p')"
@@ -211,12 +258,31 @@ case "$loc" in *"x:333 y:244"*) alok=1 ;; *) alok=0 ;; esac
 if [ "$am" = ffd8 ] && [ "$alok" = 1 ]; then ok "step --settle auto did the input and returned a JPEG"; else bad "step --settle auto: magic=$am pointer=$loc"; fi
 out="$(x step --settle auto -- no-such-xdotool-command 2>/dev/null)"; rc=$?
 if [ "$rc" = 3 ] && [ -z "$out" ]; then ok "step --settle auto prints no screenshot when the input fails (exit 3)"; else bad "step --settle auto with a bad input: exit $rc, ${#out} bytes printed"; fi
-# Medians against the old fixed wait: a screen that answers at once (react.py 0), and one that does not change.
-x bash -c 'export DISPLAY=:1; setsid python3 -IS /tmp/react.py 0 60 >/dev/null 2>&1 < /dev/null & sleep 1'
-fast_auto="$(med step --settle auto --jpeg 60 --scale 50 -- mousemove_relative 1 0)"; fast_fixed="$(med step --settle 300 --jpeg 60 --scale 50 -- mousemove_relative 1 0)"
-x pkill -f /tmp/react.py >/dev/null 2>&1; sleep 0.5
-idle_auto="$(med step --settle auto --jpeg 60 --scale 50 -- mousemove_relative 1 0)"; idle_fixed="$(med step --settle 300 --jpeg 60 --scale 50 -- mousemove_relative 1 0)"
-echo "info median of 15, in the room, $SERVER under $RUNTIME: screen answers at once: step --settle auto $fast_auto ms, step --settle 300 $fast_fixed ms; screen does not change: auto $idle_auto ms, 300 $idle_fixed ms"
+# A press whose page comes late: the button turns yellow at once (:active) and magenta 200 ms later. The
+# fixed 300 ms wait catches the page, so auto must too: it must not stop at the yellow.
+pr="$(x bash -c 'export DISPLAY=:1; python3 -IS /tmp/ui.py 4 & sleep 1
+  shot >/dev/null 2>&1; magick /work/screen.png -format %c histogram:info:- | grep -qi "#FF00FF" && echo "magenta-before"
+  step --settle auto -- mousemove 860 550 click --delay 0 1 2>/tmp/step.err | tr -d "\n" | base64 -d > /tmp/press.png
+  cat /tmp/step.err
+  magick /tmp/press.png -format %c histogram:info:- | grep -qi "#FF00FF" && echo "magenta-after"; wait' 2>&1)"
+pms="$(echo "$pr" | sed -n 's/.*settle_ms=\([0-9]*\).*/\1/p' | head -1)"
+case "$pr" in *magenta-before*) pb=1 ;; *) pb=0 ;; esac
+case "$pr" in *magenta-after*) pa=1 ;; *) pa=0 ;; esac
+case "$pr" in *rule=press*) prl=1 ;; *) prl=0 ;; esac
+if [ "$pb" = 0 ] && [ "$pa" = 1 ] && [ "$prl" = 1 ] && [ "${pms:-0}" -ge 300 ]; then
+  ok "step --settle auto waits past an instant :active repaint for a page 200 ms after a click ($(echo "$pr" | grep settle_ms))"
+else bad "step --settle auto returned before the page after a click: $(echo "$pr" | tr '\n' ' ')"; fi
+# Medians against the old fixed wait, by kind of input: a click on the button (press rule), a key and a
+# pointer move it answers at once (fast rule), and a move nothing answers (fast rule, floor).
+x bash -c 'export DISPLAY=:1; setsid python3 -IS /tmp/ui.py 120 >/dev/null 2>&1 < /dev/null & sleep 1'
+pair() { echo "auto $(med step --settle auto --jpeg 60 --scale 50 -- "$@") ms, 300 $(med step --settle 300 --jpeg 60 --scale 50 -- "$@") ms"; }
+m_click="$(pair mousemove 860 550 click --delay 0 1)"
+m_key="$(pair key a)"
+m_move="$(pair mousemove_relative 1 0)"
+x pkill -f /tmp/ui.py >/dev/null 2>&1; sleep 0.5
+m_idle="$(pair mousemove_relative 1 0)"
+rules="$(x bash -c 'export DISPLAY=:1; step --settle auto -- key a 2>&1 >/dev/null; step --settle auto -- mousemove 860 550 click --delay 0 1 2>&1 >/dev/null' | grep -o 'rule=[a-z]*' | tr '\n' ' ')"
+echo "info median of 15, in the room, $SERVER under $RUNTIME: click $m_click; key $m_key; move $m_move; idle (nothing answers) $m_idle. Rules seen for key, click: $rules"
 two() { x bash -c 'for i in $(seq 15); do s=$(date +%s%N); env DISPLAY=:1 xdotool mousemove 200 300 click 1 >/dev/null 2>&1; shot --jpeg 60 --scale 50 >/dev/null 2>&1; e=$(date +%s%N); echo $(( (e-s)/1000000 )); done | sort -n | sed -n 8p'; }
 echo "info median of 15, in the room, $SERVER under $RUNTIME: click then screenshot as two commands $(two) ms; step --settle 0 (one command) $(med step --settle 0 --jpeg 60 --scale 50 -- mousemove 200 300 click 1) ms. Through the API each command is also one exec round trip, which this does not measure"
 # Asking for the other display server on a running desktop must refuse and leave everything as it was.
