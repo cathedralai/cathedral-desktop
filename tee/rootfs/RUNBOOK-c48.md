@@ -123,7 +123,7 @@ that opens more than one stream mints per connection rather than carrying a tick
 
 ## VNC authentication
 
-The TEE box runs x11vnc with no password (`desktop-up --vnc-auth none`, set by `box-init`): it
+The TEE box runs TigerVNC (x11vnc before this change) with no password (`desktop-up --vnc-auth none`, set by `box-init`): it
 listens on localhost inside the box and the sealed stream, attested and ticketed, is the gate. The
 viewer still handles a box that asks for one, and the public-tunnel path keeps its password.
 

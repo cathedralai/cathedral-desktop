@@ -10,7 +10,9 @@ not exec, and leaves none. Nothing from the room reaches the model except the sc
 Usage:
   cathedral_computer_use.py --sandbox ID --task "Open a terminal and run uname -a" [--max-turns 40]
                             [--launch "browser https://cathedral.computer"] [--out runs]
-                            [--no-one-call-steps] [--settle auto|MS]
+                            [--no-one-call-steps] [--settle auto|MS] [--jpeg 75 | --png] [--scale 80]
+Screenshots: JPEG at quality 75, scaled to 80 percent (1024x640 of a 1280x800 desktop), by default. The
+model gives coordinates in the screenshot's pixels; the agent maps them back to the desktop before xdotool.
 Env:
   ANTHROPIC_API_KEY  Claude API key read by the Anthropic Python SDK
   CTCLI_CONFIG       optional ctcli login file for the room
@@ -21,6 +23,7 @@ import argparse
 import base64
 import datetime as dt
 import json
+import math
 import re
 import shlex
 import subprocess
@@ -32,7 +35,8 @@ import anthropic
 
 MODEL = "claude-opus-5-5"
 SYSTEM = (
-    "You are operating a Linux desktop (openbox, 1280x800) inside a Cathedral sealed sandbox. "
+    "You are operating a Linux desktop (openbox) inside a Cathedral sealed sandbox. "
+    "Screenshots are {width}x{height} pixels; give every coordinate in those pixels. "
     "Right-click the desktop background for a menu with a terminal. A browser may already be open. "
     "Work step by step. After each action take a screenshot and check the result before the next action. "
     "Use keyboard shortcuts when menus are awkward. When the task is done or impossible, say so and stop."
@@ -53,6 +57,8 @@ class Room:
         self.id = sandbox_id
         self.receipts: list[dict] = []
         self.settle = "auto"  # `step --settle`: auto (wait for a quiet screen) or milliseconds
+        self.shot_args: list[str] = []  # e.g. ["--jpeg", "75", "--scale", "80"]; empty means a full-size PNG
+        self.scale = 100  # percent: the screenshot the model sees is this much of the desktop
 
     def exec(self, argv: list, timeout: int = 40) -> str:
         cmd = ["ctcli", "sandbox", "exec", self.id, "--timeout", str(timeout), "--"] + [str(a) for a in argv]
@@ -69,14 +75,14 @@ class Room:
         return self.exec(["env", "DISPLAY=:1", "xdotool", *args])
 
     def screenshot(self) -> str:
-        """Base64 PNG of the whole display, in one receipted exec."""
-        return self.exec(["shot", "--b64"]).strip()
+        """Base64 screenshot of the whole display (PNG, or JPEG with --jpeg), in one receipted exec."""
+        return self.exec(["shot", "--b64", *self.shot_args]).strip()
 
     def step(self, *args) -> str:
         """One xdotool call, then the screen once it has settled: the input and the base64 PNG in one
         receipted exec (the room's `step`). A failed input exits non-zero and prints no screenshot."""
         try:
-            return self.exec(["step", "--settle", self.settle, "--", *args]).strip()
+            return self.exec(["step", "--settle", self.settle, *self.shot_args, "--", *args]).strip()
         except RuntimeError as e:
             # A desktop image older than `step --settle auto` refuses the flag before it runs the input
             # (step checks its flags first), so retrying with the old fixed wait cannot repeat an input.
@@ -84,7 +90,19 @@ class Room:
                 raise
             print("room's step has no --settle auto; using a fixed 300 ms wait", file=sys.stderr)
             self.settle = "300"
-            return self.exec(["step", "--settle", self.settle, "--", *args]).strip()
+            return self.exec(["step", "--settle", self.settle, *self.shot_args, "--", *args]).strip()
+
+
+def to_desktop(room, v) -> int:
+    """A coordinate the model gave in screenshot pixels, as a desktop pixel. Rounds half up."""
+    scale = getattr(room, "scale", 100)
+    return int(math.floor(float(v) * 100 / scale + 0.5)) if scale != 100 else v
+
+
+def to_screenshot(room, v: int) -> int:
+    """A desktop pixel (what xdotool reports), as a screenshot pixel the model can use again."""
+    scale = getattr(room, "scale", 100)
+    return int(math.floor(v * scale / 100 + 0.5))
 
 
 def with_mods(mods: str | None, args: list) -> list:
@@ -95,6 +113,8 @@ def do_action(room: Room, name: str, inp: dict, shot_out: list | None = None) ->
     """Run one toolset member. Returns 'image' when the caller must attach a screenshot, else text.
     With shot_out (a list) a FUSABLE action runs through room.step and its screenshot is appended there."""
     coord = inp.get("coordinate")
+    if coord:
+        coord = [to_desktop(room, coord[0]), to_desktop(room, coord[1])]
 
     fused = shot_out is not None and name in FUSABLE
 
@@ -118,7 +138,10 @@ def do_action(room: Room, name: str, inp: dict, shot_out: list | None = None) ->
     if name == "cursor_position":
         out = room.xdo("getmouselocation", "--shell")
         d = dict(line.split("=", 1) for line in out.split() if "=" in line)
-        return f"X={d.get('X')}, Y={d.get('Y')}"
+        try:
+            return f"X={to_screenshot(room, int(d['X']))}, Y={to_screenshot(room, int(d['Y']))}"
+        except (KeyError, ValueError):
+            return f"X={d.get('X')}, Y={d.get('Y')}"
     if name in BUTTONS:
         args = ["mousemove", coord[0], coord[1]] if coord else []
         rep = REPEATS.get(name, 1)
@@ -126,7 +149,8 @@ def do_action(room: Room, name: str, inp: dict, shot_out: list | None = None) ->
         run(*with_mods(inp.get("text"), args))
         return "OK"
     if name == "left_click_drag":
-        s, e = inp["start_coordinate"], inp["coordinate"]
+        s = [to_desktop(room, v) for v in inp["start_coordinate"]]
+        e = coord
         run(*with_mods(inp.get("text"), ["mousemove", s[0], s[1], "mousedown", 1, "mousemove", "--sync", e[0], e[1], "mouseup", 1]))
         return "OK"
     if name == "mouse_move":
@@ -161,8 +185,8 @@ def do_action(room: Room, name: str, inp: dict, shot_out: list | None = None) ->
     raise ValueError(f"unsupported computer action: {name}")
 
 
-def image_block(b64: str) -> dict:
-    return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}}
+def image_block(b64: str, media_type: str = "image/png") -> dict:
+    return {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": b64}}
 
 
 def settle_value(v: str) -> str:
@@ -188,17 +212,39 @@ def main() -> int:
                          "default) returns once the screen has been quiet for 50 ms, at most 1 s; a number is a "
                          "fixed wait in milliseconds (0 to 10000)")
     ap.add_argument("--settle-ms", dest="settle", type=settle_value, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    fmt = ap.add_mutually_exclusive_group()
+    fmt.add_argument("--jpeg", type=int, metavar="Q", default=75,
+                     help="JPEG screenshots at quality Q, 1 to 100 (default 75): a fraction of the PNG's bytes")
+    fmt.add_argument("--png", action="store_true", help="send lossless PNG screenshots instead of JPEG")
+    ap.add_argument("--scale", type=int, metavar="PCT", default=80,
+                    help="screenshot size in percent of the desktop, 1 to 100 (default 80: 1024x640 of 1280x800). "
+                         "Clicks are mapped back to the desktop; 100 sends full size")
+    ap.add_argument("--display", default="1280x800", metavar="WxH",
+                    help="the desktop's size, as desktop-up --res started it (default 1280x800)")
     args = ap.parse_args()
+    if not args.png and not 1 <= args.jpeg <= 100:
+        ap.error("--jpeg must be 1 to 100")
+    if not 1 <= args.scale <= 100:
+        ap.error("--scale must be 1 to 100")
+    m = re.fullmatch(r"(\d+)x(\d+)", args.display)
+    if not m:
+        ap.error("--display must be WIDTHxHEIGHT, e.g. 1280x800")
+    # shot scales with ImageMagick's -scale N%, which rounds each side to the nearest pixel.
+    shot_w, shot_h = (int(math.floor(int(v) * args.scale / 100 + 0.5)) for v in m.groups())
 
     room = Room(args.sandbox)
     room.settle = args.settle
+    room.scale = args.scale
+    room.shot_args = ([] if args.png else ["--jpeg", str(args.jpeg)]) + (["--scale", str(args.scale)] if args.scale != 100 else [])
+    media_type, ext = ("image/png", "png") if args.png else ("image/jpeg", "jpg")
+    system = SYSTEM.format(width=shot_w, height=shot_h)
     run_dir = Path(args.out) / dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     run_dir.mkdir(parents=True, exist_ok=True)
     shots = 0
 
     def keep(b64: str) -> str:
         nonlocal shots
-        (run_dir / f"step-{shots:03d}.png").write_bytes(base64.b64decode(b64))
+        (run_dir / f"step-{shots:03d}.{ext}").write_bytes(base64.b64decode(b64))
         shots += 1
         return b64
 
@@ -222,12 +268,12 @@ def main() -> int:
             time.sleep(3)
 
         tools = [{"type": "computer_toolset_20260801", "configs": {"zoom": {"enabled": False}}}]
-        messages = [{"role": "user", "content": [{"type": "text", "text": args.task}, image_block(snap())]}]
+        messages = [{"role": "user", "content": [{"type": "text", "text": args.task}, image_block(snap(), media_type)]}]
         for turn in range(1, args.max_turns + 1):
             resp = client.beta.messages.create(
                 model=args.model,
                 max_tokens=4096,
-                system=SYSTEM,
+                system=system,
                 tools=tools,
                 messages=messages,
                 betas=["server-side-fallback-2026-07-01"],
@@ -259,7 +305,7 @@ def main() -> int:
                     r = do_action(room, tu.name, inp, shot_out)
                     if shot_out:
                         fused = keep(shot_out[-1])
-                    content = [image_block(snap())] if r == "image" else [{"type": "text", "text": r}]
+                    content = [image_block(snap(), media_type)] if r == "image" else [{"type": "text", "text": r}]
                     results.append({**base, "content": content})
                     new_receipts = room.receipts[prior_receipts:]
                     request_ids = [entry["request_id"] for entry in new_receipts]
@@ -270,7 +316,7 @@ def main() -> int:
                     results.append({**base, "is_error": True, "content": [{"type": "text", "text": f"{type(e).__name__}: {e}"[:500]}]})
                     print(f"[turn {turn}] {tu.name} failed: {e}", file=sys.stderr)
             if tool_uses[-1].name != "screenshot" and not failed:
-                results[-1]["content"] = list(results[-1]["content"]) + [image_block(fused if fused is not None else snap())]
+                results[-1]["content"] = list(results[-1]["content"]) + [image_block(fused if fused is not None else snap(), media_type)]
             messages.append({"role": "user", "content": results})
 
     except BaseException as exc:
