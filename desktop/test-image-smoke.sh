@@ -122,16 +122,14 @@ if [ "$sm" = ffd8 ] && [ "$ss" -gt 1000 ] && [ "$lok" = 1 ]; then ok "step did t
 out="$(x step -- no-such-xdotool-command 2>/dev/null)"; rc=$?
 if [ "$rc" = 3 ] && [ -z "$out" ]; then ok "step prints no screenshot when the input fails (exit 3)"; else bad "step with a bad input: exit $rc, ${#out} bytes printed"; fi
 x step --settle abc >/dev/null 2>&1; [ $? = 2 ] && ok "step refuses a bad --settle" || bad "step accepted a bad --settle"
-# settle: wait until the screen is quiet (no X DAMAGE for 50 ms, at most 1 s), what `step --settle auto` runs
-# in place of a fixed sleep. Timed inside the room, so docker exec start-up is not counted.
-st="$(x bash -c 's=$(date +%s%N); settle --max 1000 --verbose 2>&1; echo "rc=$? ms=$(( ($(date +%s%N) - s) / 1000000 ))"' 2>/dev/null)"
-src="$(echo "$st" | sed -n 's/^rc=\([0-9]*\) ms=.*/\1/p')"; sms="$(echo "$st" | sed -n 's/^rc=[0-9]* ms=\([0-9]*\)$/\1/p')"
-if [ "$src" = 0 ] && [ -n "$sms" ] && [ "$sms" -lt 1200 ]; then ok "settle returns on an idle desktop in $sms ms ($(echo "$st" | head -1))"; else bad "settle on an idle desktop: $st"; fi
-# The positive control: while a window repaints every 10 ms, settle must wait to its cap, not return early.
-# A window we draw ourselves, not the root background (under the compositor the overlay covers the root, so
-# an xsetroot loop changes nothing on screen) and not ico (it drew in some jobs and stalled in others).
-docker exec -i "$cid" sh -c 'cat > /tmp/draw.py' <<'PY'
-import ctypes, time
+# settle: what `step --settle auto` runs the input through. It baselines the screen before the input,
+# returns 50 ms after the screen's answer stops changing, waits the 300 ms floor when nothing changes, and
+# never more than 1 s. Times are taken inside the room, so docker exec start-up is not counted.
+# Two small X clients the checks below run in the room (python3 and libX11 are in the image):
+#   draw.py SECONDS        a window that repaints every 10 ms (the screen never goes quiet)
+#   react.py DELAY_MS SEC  a grey window that turns magenta, then cyan, DELAY_MS after each pointer move
+docker exec -i "$cid" sh -c 'cat > /tmp/xlib.py' <<'PY'
+import ctypes
 x = ctypes.CDLL("libX11.so.6")
 P, U, I = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int
 x.XOpenDisplay.restype, x.XOpenDisplay.argtypes = P, [ctypes.c_char_p]
@@ -143,26 +141,82 @@ x.XDefaultGC.restype, x.XDefaultGC.argtypes = P, [P, I]
 x.XSetForeground.argtypes = [P, P, U]
 x.XFillRectangle.argtypes = [P, U, P, I, I, ctypes.c_uint, ctypes.c_uint]
 x.XFlush.argtypes = [P]
+R = ctypes.POINTER(U); N = ctypes.POINTER(I)
+x.XQueryPointer.argtypes = [P, U, R, R, N, N, N, N, ctypes.POINTER(ctypes.c_uint)]
 d = x.XOpenDisplay(b":1")
-w = x.XCreateSimpleWindow(d, x.XDefaultRootWindow(d), 100, 100, 320, 200, 0, 0, 0)
+root = x.XDefaultRootWindow(d)
+w = x.XCreateSimpleWindow(d, root, 700, 450, 320, 200, 0, 0, 0x808080)
 x.XMapRaised(d, w)
+x.XFlush(d)
 gc = x.XDefaultGC(d, 0)
-end, i = time.monotonic() + 3, 0
-while time.monotonic() < end:
-    x.XSetForeground(d, gc, (i * 0x0a0703) & 0xFFFFFF)
+def fill(colour):
+    x.XSetForeground(d, gc, colour)
     x.XFillRectangle(d, w, gc, 0, 0, 320, 200)
     x.XFlush(d)
+def pointer():
+    r, c, a, b, e, f, m = U(), U(), I(), I(), I(), I(), ctypes.c_uint()
+    x.XQueryPointer(d, root, r, c, a, b, e, f, m)
+    return a.value, b.value
+PY
+docker exec -i "$cid" sh -c 'cat > /tmp/draw.py' <<'PY'
+import sys, time
+sys.path.insert(0, "/tmp")
+from xlib import fill
+end, i = time.monotonic() + float(sys.argv[1]), 0
+while time.monotonic() < end:
+    fill((i * 0x0a0703) & 0xFFFFFF)
     i += 1
     time.sleep(0.01)
 PY
-busy="$(x bash -c 'export DISPLAY=:1; python3 -IS /tmp/draw.py & sleep 1; settle --max 1000 --verbose 2>&1; wait' 2>&1)"
-case "$busy" in *"cap reached"*) ok "settle waits while a window keeps drawing ($busy)" ;; *) bad "settle while a window keeps drawing said '$busy', want the cap" ;; esac
+docker exec -i "$cid" sh -c 'cat > /tmp/react.py' <<'PY'
+import sys, time
+sys.path.insert(0, "/tmp")
+from xlib import fill, pointer
+delay, end = int(sys.argv[1]) / 1000.0, time.monotonic() + float(sys.argv[2])
+last, n = pointer(), 0
+while time.monotonic() < end:
+    p = pointer()
+    if p != last:
+        last = p
+        time.sleep(delay)
+        fill((0xFF00FF, 0x00FFFF)[n % 2])
+        n += 1
+    time.sleep(0.002)
+PY
+st="$(x bash -c 's=$(date +%s%N); settle --verbose 2>&1; echo "rc=$? ms=$(( ($(date +%s%N) - s) / 1000000 ))"' 2>/dev/null)"
+src="$(echo "$st" | sed -n 's/^rc=\([0-9]*\) ms=.*/\1/p')"; sms="$(echo "$st" | sed -n 's/^rc=[0-9]* ms=\([0-9]*\)$/\1/p')"
+# Nothing changes, so the floor (result=floor); a clock or a caret that blinks would end it as quiet sooner.
+case "$st" in *"result=floor"*|*"result=quiet"*) fl=1 ;; *) fl=0 ;; esac
+if [ "$src" = 0 ] && [ "$fl" = 1 ] && [ "$sms" -lt 1200 ] 2>/dev/null; then ok "settle on an idle desktop returns in $sms ms ($(echo "$st" | head -1))"; else bad "settle on an idle desktop: $st"; fi
+# The screen never goes quiet: settle must wait to its cap, not return early.
+busy="$(x bash -c 'export DISPLAY=:1; python3 -IS /tmp/draw.py 3 & sleep 1; settle --verbose 2>&1; wait' 2>&1)"
+case "$busy" in *"result=cap"*) ok "settle waits to its cap while a window keeps drawing ($busy)" ;; *) bad "settle while a window keeps drawing said '$busy', want result=cap" ;; esac
 x settle --quiet abc >/dev/null 2>&1; [ $? = 2 ] && ok "settle refuses a bad flag" || bad "settle accepted a bad flag"
+# The answer comes late (a link whose page paints after the network): the window turns magenta 200 ms after
+# the pointer moves. step must not return the old screen. Full-size PNG so the colour is exact.
+late="$(x bash -c 'export DISPLAY=:1; python3 -IS /tmp/react.py 200 4 & sleep 1
+  shot >/dev/null 2>&1; magick /work/screen.png -format %c histogram:info:- | grep -qi "#FF00FF" && echo "magenta-before"
+  step --settle auto -- mousemove_relative 3 0 2>/tmp/step.err | tr -d "\n" | base64 -d > /tmp/late.png
+  echo "rc=${PIPESTATUS[0]}"; cat /tmp/step.err
+  magick /tmp/late.png -format %c histogram:info:- | grep -qi "#FF00FF" && echo "magenta-after"; wait' 2>&1)"
+lms="$(echo "$late" | sed -n 's/.*settle_ms=\([0-9]*\).*/\1/p' | head -1)"; lev="$(echo "$late" | sed -n 's/.*damage_events=\([0-9]*\).*/\1/p' | head -1)"
+case "$late" in *magenta-before*) lb=1 ;; *) lb=0 ;; esac
+case "$late" in *magenta-after*) la=1 ;; *) la=0 ;; esac
+if [ "$lb" = 0 ] && [ "$la" = 1 ] && [ "${lms:-0}" -ge 200 ] && [ "${lev:-0}" -ge 1 ]; then
+  ok "step --settle auto waits for a paint 200 ms after the input ($(echo "$late" | grep settle_ms))"
+else bad "step --settle auto missed a paint 200 ms after the input: $(echo "$late" | tr '\n' ' ')"; fi
 x step --settle auto --jpeg 60 --scale 50 -- mousemove 333 244 2>/dev/null | tr -d '\n' | base64 -d > /tmp/smoke-auto.jpg 2>/dev/null
 am="$(head -c 2 /tmp/smoke-auto.jpg | od -An -tx1 | tr -d ' \n')"; loc="$(x env DISPLAY=:1 xdotool getmouselocation 2>/dev/null)"
 case "$loc" in *"x:333 y:244"*) alok=1 ;; *) alok=0 ;; esac
 if [ "$am" = ffd8 ] && [ "$alok" = 1 ]; then ok "step --settle auto did the input and returned a JPEG"; else bad "step --settle auto: magic=$am pointer=$loc"; fi
-echo "info median of 15, in the room, $SERVER under $RUNTIME: step --settle auto $(med step --settle auto --jpeg 60 --scale 50 -- mousemove 200 300 click 1) ms; step --settle 300 (the agent's old default) $(med step --settle 300 --jpeg 60 --scale 50 -- mousemove 200 300 click 1) ms"
+out="$(x step --settle auto -- no-such-xdotool-command 2>/dev/null)"; rc=$?
+if [ "$rc" = 3 ] && [ -z "$out" ]; then ok "step --settle auto prints no screenshot when the input fails (exit 3)"; else bad "step --settle auto with a bad input: exit $rc, ${#out} bytes printed"; fi
+# Medians against the old fixed wait: a screen that answers at once (react.py 0), and one that does not change.
+x bash -c 'export DISPLAY=:1; setsid python3 -IS /tmp/react.py 0 60 >/dev/null 2>&1 < /dev/null & sleep 1'
+fast_auto="$(med step --settle auto --jpeg 60 --scale 50 -- mousemove_relative 1 0)"; fast_fixed="$(med step --settle 300 --jpeg 60 --scale 50 -- mousemove_relative 1 0)"
+x pkill -f /tmp/react.py >/dev/null 2>&1; sleep 0.5
+idle_auto="$(med step --settle auto --jpeg 60 --scale 50 -- mousemove_relative 1 0)"; idle_fixed="$(med step --settle 300 --jpeg 60 --scale 50 -- mousemove_relative 1 0)"
+echo "info median of 15, in the room, $SERVER under $RUNTIME: screen answers at once: step --settle auto $fast_auto ms, step --settle 300 $fast_fixed ms; screen does not change: auto $idle_auto ms, 300 $idle_fixed ms"
 two() { x bash -c 'for i in $(seq 15); do s=$(date +%s%N); env DISPLAY=:1 xdotool mousemove 200 300 click 1 >/dev/null 2>&1; shot --jpeg 60 --scale 50 >/dev/null 2>&1; e=$(date +%s%N); echo $(( (e-s)/1000000 )); done | sort -n | sed -n 8p'; }
 echo "info median of 15, in the room, $SERVER under $RUNTIME: click then screenshot as two commands $(two) ms; step --settle 0 (one command) $(med step --settle 0 --jpeg 60 --scale 50 -- mousemove 200 300 click 1) ms. Through the API each command is also one exec round trip, which this does not measure"
 # Asking for the other display server on a running desktop must refuse and leave everything as it was.
