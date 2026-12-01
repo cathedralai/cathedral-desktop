@@ -65,9 +65,11 @@ jobs:
       - name: Desktop image startup lifecycle
         run: |
           bash -n desktop/desktop-up desktop/bootstrap tee/rootfs/box-init tee/rootfs/build-desktop-rootfs.sh \
-            tee/rootfs/box-dhcp tee/rootfs/initrd-init-desktop
+            tee/rootfs/box-dhcp tee/rootfs/initrd-init-desktop tee/rootfs/launch-chip-box.sh
           python desktop/test_startup.py
           python desktop/test_settle_rules.py
+      - name: Chip-check launch script
+        run: python tee/rootfs/test_launch_chip_box.py
       - name: Browser verifier
         run: node tee/web/test-snp-verify.mjs
       - name: Combined runner acceptance and cleanup
