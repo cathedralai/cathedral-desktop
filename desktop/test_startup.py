@@ -172,8 +172,10 @@ class StartupTest(unittest.TestCase):
         source = (HERE / "desktop-up").read_text()
         launch = source[source.index("CHILDREN=()"):source.index("foreground_cleanup()")]
         # Execute only the actual launch helper, never the host-mutating desktop script.
+        # `setsid "$@" &` forks first and the child calls setsid() a moment later, so the check waits
+        # up to 2 s for the child to lead its own group instead of reading it once (it raced in CI).
         script = launch + '''\nlaunch sleep 60
-exec "$1" -c 'import os,signal,sys; p=int(sys.argv[1]); assert os.getpgid(p)==p; assert os.waitpid(p,os.WNOHANG)==(0,0); os.killpg(p,signal.SIGTERM); os.waitpid(p,0)' "${CHILDREN[0]}"
+exec "$1" -c 'import os,signal,sys,time; p=int(sys.argv[1]); any(os.getpgid(p)==p or time.sleep(0.01) for _ in range(200)); assert os.getpgid(p)==p; assert os.waitpid(p,os.WNOHANG)==(0,0); os.killpg(p,signal.SIGTERM); os.waitpid(p,0)' "${CHILDREN[0]}"
 '''
         subprocess.run(["bash", "-c", script, "test", sys.executable], check=True, timeout=5)
 
