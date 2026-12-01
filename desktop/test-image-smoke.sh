@@ -90,7 +90,9 @@ x grep -q 'label="Cathedral"' /root/.config/openbox/menu.xml && ok "cathedral wa
 b="$(bg)"; n="${b%% *}"
 if [ "${n:-0}" -gt 50 ] 2>/dev/null; then ok "cathedral wallpaper is back ($n colours)"; else bad "cathedral wallpaper not back: reads '$b'"; fi
 # Compositor (--compositor): off unless asked for, kept like the wallpaper, and stoppable live.
-picom_up() { x pgrep -x picom >/dev/null 2>&1; }
+# A stopped picom is reparented to the container's PID 1 (sleep infinity), which never reaps it, so it
+# stays listed as a zombie. Count only live ones, as desktop-up's running() does.
+picom_up() { x sh -c 'for p in $(pgrep -x picom); do s=$(sed "s/.*) //" /proc/$p/stat 2>/dev/null | cut -d" " -f1); [ -n "$s" ] && [ "$s" != Z ] && exit 0; done; exit 1' >/dev/null 2>&1; }
 if x test -e /work/desktop-compositor; then bad "a compositor choice was saved without being asked"; else ok "no compositor choice is saved until one is made"; fi
 picom_up && bad "picom runs on a fresh desktop" || ok "no compositor by default"
 wp --compositor picom; sleep 0.5
