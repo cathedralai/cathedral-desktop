@@ -109,6 +109,11 @@ class Launched:
             os.killpg(self.proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        except PermissionError:
+            # macOS answers EPERM, not ESRCH, when the group's only member is the exited, unreaped leader.
+            # Linux still counts that zombie in the group. Anything else alive is a real failure.
+            if self.proc.poll() is None:
+                raise
         self.proc.wait()
         self._halted = True
 

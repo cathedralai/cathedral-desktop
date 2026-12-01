@@ -151,6 +151,20 @@ def wait_gone(pid: int, timeout: float = 5) -> bool:
 
 
 class SignalCleanupTests(unittest.TestCase):
+    def test_halt_after_the_box_exited_on_its_own(self):
+        """A box whose shell exits by itself leaves an unreaped leader; halt() must still return."""
+        launched = runner.Launched("echo DONE")
+        try:
+            self.assertEqual(launched.wait_for("DONE", time.monotonic() + 5), "DONE")
+            deadline = time.monotonic() + 5
+            while launched.lines.get(timeout=5) is not None and time.monotonic() < deadline:
+                pass
+            time.sleep(0.2)  # the leader has exited; nothing has reaped it
+            launched.halt()
+            self.assertEqual(launched.proc.returncode, 0)
+        finally:
+            launched.proc.stdout.close()
+
     def test_launched_halts_its_box_when_setup_fails_after_popen(self):
         """Nothing outside holds the box until Launched() returns, so Launched() must halt it itself."""
         created = []
@@ -178,9 +192,9 @@ class SignalCleanupTests(unittest.TestCase):
         import subprocess
         import sys
         here = Path(__file__).resolve().parent
-        # Two windows, each slowed so the signal lands in it. inside: Launched() is still setting up (its own
-        # cleanup covers that). after: Launched() has returned and check_box has not stored the box yet (only
-        # the deferral covers that).
+        # Two windows, each slowed so the signal lands in it. inside: Launched() is still setting up. after:
+        # Launched() has returned and check_box has not stored the box yet. The deferral halts the box in both;
+        # Launched's own cleanup is the backstop for "inside" only, so removing the deferral fails "after".
         slow = {
             "inside": (
                 "start = threading.Thread.start\n"
