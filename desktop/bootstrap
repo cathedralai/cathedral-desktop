@@ -35,8 +35,10 @@ if [ "$need" = 1 ]; then
   apt-get clean
   : > /tmp/cloudflared.deb
 fi
-# GitHub release downloads fail now and then with odd statuses (HTTP 618 twice on 1 Dec 2026, failing
-# the kasm image job); both downloads retry, and the sha256 checks below still guard the bytes.
+# GitHub release downloads fail now and then with odd statuses (HTTP 618 at least five times on 1 Dec
+# 2026, failing desktop-image jobs); both downloads retry. Where the build pins a sha256 (the Dockerfile
+# pins both), the check after each download still guards the bytes; a stock room's latest cloudflared
+# has no pinned hash, as before.
 # Optional, for `desktop-up --server kasm`: KasmVNC, only when the build names a version (the Dockerfile
 # pins KASMVNC_VERSION and KASMVNC_SHA256). A stock room bootstrap does not install it.
 if [ -n "${KASMVNC_VERSION:-}" ] && ! command -v Xkasmvnc >/dev/null; then
