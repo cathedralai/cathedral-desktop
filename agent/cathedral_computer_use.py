@@ -71,7 +71,12 @@ class InputMayHaveHappened(Exception):
 
 
 class Room:
-    """A sealed sandbox reached only through ctcli; log exec request IDs for later receipt checks."""
+    """A sealed sandbox reached only through ctcli, every exec sealed to the attested guest.
+
+    --sealed makes ctcli seal the command or refuse, never fall back to plaintext. On that path ctcli checks
+    the guest-signed receipt of every exec itself (exit 125 when it cannot) and prints no request id, so a
+    request id is logged only when ctcli prints one.
+    """
 
     def __init__(self, sandbox_id: str):
         self.id = sandbox_id
@@ -81,14 +86,13 @@ class Room:
         self.scale = 100  # percent: the screenshot the model sees is this much of the desktop
 
     def exec(self, argv: list, timeout: int = 40) -> str:
-        cmd = ["ctcli", "sandbox", "exec", self.id, "--timeout", str(timeout), "--"] + [str(a) for a in argv]
+        cmd = ["ctcli", "sandbox", "exec", self.id, "--sealed", "--timeout", str(timeout), "--"] + [str(a) for a in argv]
         p = subprocess.run(cmd, capture_output=True, text=True)
         m = re.search(r"exec request id: (\S+)", p.stderr)
-        self.receipts.append({"request_id": m.group(1) if m else None, "argv": [str(a) for a in argv], "rc": p.returncode})
+        self.receipts.append({"request_id": m.group(1) if m else None, "sealed": True, "argv": [str(a) for a in argv],
+                              "rc": p.returncode})
         if p.returncode != 0:
             raise ExecError(p.returncode, p.stderr.strip()[-300:])
-        if not m:
-            raise RuntimeError("ctcli returned success without an exec request id")
         return p.stdout
 
     def xdo(self, *args) -> str:
@@ -240,8 +244,10 @@ def image_block(b64: str, media_type: str = "image/png") -> dict:
 
 
 def settle_value(v: str) -> str:
-    if v == "auto" or (v.isdigit() and int(v) <= 10000):
+    if v == "auto":
         return v
+    if v.isdigit() and int(v) <= 10000:
+        return str(int(v))  # step reads the value in shell arithmetic, where a leading zero means octal
     raise argparse.ArgumentTypeError("must be auto or milliseconds, 0 to 10000")
 
 

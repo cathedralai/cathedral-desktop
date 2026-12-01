@@ -388,13 +388,33 @@ class ExecRequestLogTests(unittest.TestCase):
             self.agent = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(self.agent)
 
-    def test_success_requires_ctcli_request_id(self):
+    def test_every_exec_is_sealed_and_needs_no_request_id(self):
+        """ctcli 0.6.0+ seals by default and its sealed path prints no request id; it checks the receipt itself."""
         room = self.agent.Room("test-room")
         response = types.SimpleNamespace(returncode=0, stdout="ok", stderr="")
-        with patch.object(self.agent.subprocess, "run", return_value=response):
-            with self.assertRaisesRegex(RuntimeError, "without an exec request id"):
-                room.exec(["true"])
+        with patch.object(self.agent.subprocess, "run", return_value=response) as run:
+            self.assertEqual(room.exec(["true"]), "ok")
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[:5], ["ctcli", "sandbox", "exec", "test-room", "--sealed"])
+        self.assertLess(cmd.index("--sealed"), cmd.index("--"))
         self.assertIsNone(room.receipts[0]["request_id"])
+        self.assertTrue(room.receipts[0]["sealed"])
+
+    def test_a_ctcli_that_cannot_seal_stops_the_run(self):
+        room = self.agent.Room("test-room")
+        response = types.SimpleNamespace(returncode=2, stdout="", stderr="ctcli: error: unrecognized arguments: --sealed")
+        with patch.object(self.agent.subprocess, "run", return_value=response):
+            with self.assertRaises(self.agent.ExecError) as raised:
+                room.exec(["true"])
+        self.assertEqual(raised.exception.rc, 2)
+
+    def test_settle_milliseconds_lose_leading_zeros(self):
+        self.assertEqual(self.agent.settle_value("0300"), "300")
+        self.assertEqual(self.agent.settle_value("08"), "8")
+        self.assertEqual(self.agent.settle_value("auto"), "auto")
+        for bad in ("10001", "-1", "3e2", ""):
+            with self.assertRaises(self.agent.argparse.ArgumentTypeError):
+                self.agent.settle_value(bad)
 
     def test_logs_request_id_without_calling_it_a_receipt(self):
         room = self.agent.Room("test-room")
