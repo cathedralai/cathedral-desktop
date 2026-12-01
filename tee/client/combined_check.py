@@ -107,6 +107,16 @@ class Launched:
         self._halted = True
 
 
+def desktop_uptime(line: str) -> str:
+    """The uptime from `DESKTOP ready <uptime> [vnc-up|vnc-down] <desktop-up's last line>`.
+    Raises when box-init saw no live display server: desktop-up's last line comes from its flags,
+    so without this a box whose Xtigervnc died would still pass --wait-desktop."""
+    words = line.split("DESKTOP ready", 1)[1].split()
+    if "vnc-down" in words[1:2]:
+        raise RuntimeError(f"the box's display server is not running: {line.strip()}")
+    return words[0]
+
+
 def net_address(console: list[str]) -> str | None:
     """The box's IP from `NET 10.99.9.13/24 via ...`, or None when it has no usable one."""
     # Only the final `NET <addr> via <script>` line names the address; box-init prints diagnostic NET lines
@@ -241,7 +251,7 @@ def check_box(name: str, a, verify: Verify, binary: bytes, tampered: bool, launc
             box.wait_for("LISTEN", deadline)
             if a.wait_desktop:
                 ready = box.wait_for("DESKTOP ready", deadline)
-                res["desktop_uptime"] = ready.split()[-1]
+                res["desktop_uptime"] = desktop_uptime(ready)
             res["ms"]["boot"] = (time.monotonic() - box.t0) * 1000
             host = net_address(box.console) or a.host
             if not host:

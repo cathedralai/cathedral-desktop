@@ -64,7 +64,7 @@ jobs:
       - run: pip install "cryptography==${CRYPTOGRAPHY_VERSION}"
       - name: Desktop image startup lifecycle
         run: |
-          bash -n desktop/desktop-up desktop/bootstrap
+          bash -n desktop/desktop-up desktop/bootstrap tee/rootfs/box-init tee/rootfs/build-desktop-rootfs.sh
           python desktop/test_startup.py
       - name: Browser verifier
         run: node tee/web/test-snp-verify.mjs

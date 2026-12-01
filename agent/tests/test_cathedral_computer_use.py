@@ -1,6 +1,8 @@
 """Evidence status must match the outcome of the computer-use loop."""
 
 import base64
+import contextlib
+import io
 import importlib.util
 import json
 import sys
@@ -17,23 +19,47 @@ PNG = base64.b64encode(
 ).decode()
 
 
+def png_header(w, h):
+    """The start of a PNG: signature and IHDR. The agent reads only this."""
+    return base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\x0dIHDR" + w.to_bytes(4, "big") + h.to_bytes(4, "big")
+                            + b"\x08\x02\x00\x00\x00" + b"\x00" * 4).decode()
+
+
+def jpeg_header(w, h):
+    """SOI, an APP0 segment, then SOF0 with the size, as a real JPEG starts."""
+    app0 = b"\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+    sof0 = b"\xff\xc0\x00\x11\x08" + h.to_bytes(2, "big") + w.to_bytes(2, "big") + b"\x03" + b"\x01\x22\x00" * 3
+    return base64.b64encode(b"\xff\xd8" + app0 + sof0 + b"\xff\xd9").decode()
+
+
 class FakeRoom:
+    """Answers screenshots in the format and size the flags ask for, like the room's shot."""
+    desktop = (1280, 800)
+
     def __init__(self, sandbox_id):
         self.id = sandbox_id
         self.receipts = []
 
+    def image(self):
+        args = getattr(self, "shot_args", [])
+        scale = int(args[args.index("--scale") + 1]) if "--scale" in args else 100
+        w, h = (int(v * scale / 100 + 0.5) for v in self.desktop)
+        return jpeg_header(w, h) if "--jpeg" in args else png_header(w, h)
+
     def screenshot(self):
         self.receipts.append({"request_id": f"shot-{len(self.receipts)}", "argv": ["shot"], "rc": 0})
-        return PNG
+        return self.image()
 
     def xdo(self, *args):
         self.receipts.append({"request_id": f"action-{len(self.receipts)}", "argv": list(args), "rc": 0})
+        if args and args[0] == "getdisplaygeometry":
+            return f"{self.desktop[0]} {self.desktop[1]}\n"
         return "X=5\nY=6\n" if args and args[0] == "getmouselocation" else ""
 
     def step(self, *args):
         self.receipts.append({"request_id": f"step-{len(self.receipts)}", "argv": list(args), "rc": 0,
                               "settle": getattr(self, "settle", None)})
-        return PNG
+        return self.image()
 
 
 class AgentLoopStatusTests(unittest.TestCase):
@@ -176,14 +202,19 @@ class AgentLoopStatusTests(unittest.TestCase):
         gets next, the execs in order, and the sleeps the agent took."""
         agent = self.agent
 
+        shots = []
+
         class StepFails(agent.Room):
+            desktop, image = FakeRoom.desktop, FakeRoom.image  # shots in the format and size asked for
+
             def exec(self, argv, timeout=40):
                 argv = [str(a) for a in argv]
                 failed = argv[0] == "step"
                 self.receipts.append({"request_id": f"r-{len(self.receipts)}", "argv": argv, "rc": rc if failed else 0})
                 if failed:
                     raise agent.ExecError(rc, "step: failed")
-                return PNG + "\n"
+                shots.append(self.image())
+                return shots[-1] + "\n"
 
         seen, sleeps = {}, []
 
@@ -201,16 +232,16 @@ class AgentLoopStatusTests(unittest.TestCase):
             self.agent.main()
         run_dir = next(Path(self.tmp.name).iterdir())
         execs = [e["argv"][0] for e in json.loads((run_dir / "receipts.json").read_text())["execs"]]
-        return seen["calls"][1][-1]["content"][0], execs, sleeps
+        return seen["calls"][1][-1]["content"][0], execs, sleeps, shots
 
     def assert_fresh_screenshot(self, rc):
         """Any step failure but usage may come after the input was sent: never repeat it; wait 300 ms,
         take a fresh screenshot (no input) and show it to the model with the warning."""
-        result, execs, sleeps = self.failing_step_turn(rc)
+        result, execs, sleeps, shots = self.failing_step_turn(rc)
         self.assertNotIn("is_error", result)
         self.assertEqual([c["type"] for c in result["content"]], ["text", "image"])
         self.assertEqual(result["content"][0]["text"], self.agent.UNKNOWN_INPUT)
-        self.assertEqual(result["content"][1]["source"]["data"], PNG)
+        self.assertEqual(result["content"][1]["source"]["data"], shots[-1])
         self.assertEqual(execs, ["shot", "step", "shot"])  # the step once, then a shot with no input
         self.assertEqual(sleeps, [0.3])
         self.assertEqual(self.shots_written(), ["step-000.jpg", "step-001.jpg"])
@@ -225,7 +256,7 @@ class AgentLoopStatusTests(unittest.TestCase):
         self.assert_fresh_screenshot(4)
 
     def test_step_usage_error_is_a_plain_error_with_no_screenshot(self):
-        result, execs, sleeps = self.failing_step_turn(2)
+        result, execs, sleeps, _ = self.failing_step_turn(2)
         self.assertTrue(result["is_error"])
         self.assertEqual([c["type"] for c in result["content"]], ["text"])
         self.assertIn("exec rc=2", result["content"][0]["text"])
@@ -493,8 +524,61 @@ class SmallScreenshotTests(unittest.TestCase):
         self.assertEqual(room.receipts[1]["argv"], ["mousemove", 12, 34, "click", "--delay", 0, 1])
 
     def test_other_display_sizes_set_the_screenshot_size(self):
-        _, sent, _ = self.run_with(["--display", "1920x1080", "--scale", "50"])
+        with patch.object(FakeRoom, "desktop", (1920, 1080)):
+            _, sent, _ = self.run_with(["--display", "1920x1080", "--scale", "50"])
         self.assertIn("Screenshots are 960x540 pixels", sent[0]["system"])
+
+    def test_the_model_is_told_the_real_screenshot_size(self):
+        """A desktop started with another --res: the prompt follows the screenshot, not --display."""
+        with patch.object(FakeRoom, "desktop", (1920, 1080)):
+            _, sent, _ = self.run_with([])
+        self.assertIn("Screenshots are 1536x864 pixels", sent[0]["system"])
+
+    def test_an_old_image_that_ignores_jpeg_fails_clearly(self):
+        class OldShot(FakeRoom):
+            def image(self):
+                return png_header(1280, 800)  # shot before --jpeg/--scale: always a full PNG
+        args = ["cathedral_computer_use.py", "--sandbox", "r", "--task", "t", "--max-turns", "1", "--out", self.tmp.name]
+        client = types.SimpleNamespace(beta=types.SimpleNamespace(messages=types.SimpleNamespace(create=lambda **_: None)))
+        with patch.object(self.agent, "Room", OldShot), patch.object(self.agent.anthropic, "Anthropic", return_value=client, create=True), \
+                patch.object(sys, "argv", args):
+            with self.assertRaisesRegex(RuntimeError, "is png, not jpg.*--png --scale 100"):
+                self.agent.main()
+
+    def test_an_old_png_image_that_ignores_scale_maps_clicks_by_the_real_size(self):
+        """--png passes the format check on an image whose shot ignores --scale: full-size screenshots.
+        The agent must read the desktop size and stop scaling clicks, not send (1000,700) to 1250,875."""
+        err = io.StringIO()
+        with patch.object(FakeRoom, "image", lambda self: png_header(1280, 800)), contextlib.redirect_stderr(err):
+            code, sent, room = self.run_with(["--png"])
+        self.assertEqual(code, 0)
+        self.assertIn("Screenshots are 1280x800 pixels", sent[0]["system"])
+        self.assertEqual(room.scale, 100)
+        self.assertIn(["getdisplaygeometry"], [r["argv"] for r in room.receipts])
+        self.assertEqual(self.agent.to_desktop(room, 1000), 1000)
+        self.assertIn("mapped at 100 percent", err.getvalue())
+
+    def test_a_desktop_at_another_size_keeps_the_scale_ratio(self):
+        """shot honours --scale, so the real ratio is --scale: the read must not change the mapping."""
+        with patch.object(FakeRoom, "desktop", (1600, 1000)):
+            _, sent, room = self.run_with([])
+        self.assertIn("Screenshots are 1280x800 pixels", sent[0]["system"])
+        self.assertAlmostEqual(room.scale, 80)
+        self.assertEqual(self.agent.to_desktop(room, 1279), 1599)
+
+    def test_the_expected_size_needs_no_extra_exec(self):
+        _, _, room = self.run_with([])
+        self.assertNotIn(["getdisplaygeometry"], [r["argv"] for r in room.receipts])
+
+    def test_sides_at_different_scales_stop_the_run(self):
+        with patch.object(FakeRoom, "image", lambda self: png_header(1280, 600)):
+            with self.assertRaisesRegex(RuntimeError, "not one scale"):
+                self.run_with(["--png"])
+
+    def test_image_info_reads_png_and_jpeg_headers(self):
+        self.assertEqual(self.agent.image_info(base64.b64decode(png_header(1280, 800))), ("png", 1280, 800))
+        self.assertEqual(self.agent.image_info(base64.b64decode(jpeg_header(1024, 640))), ("jpeg", 1024, 640))
+        self.assertIsNone(self.agent.image_info(b"not an image"))
 
     def test_bad_values_are_refused(self):
         for extra in (["--scale", "0"], ["--scale", "101"], ["--png", "--jpeg", "70"], ["--display", "big"]):

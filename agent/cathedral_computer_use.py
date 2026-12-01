@@ -132,6 +132,24 @@ def to_screenshot(room, v: int) -> int:
     return int(math.floor(v * scale / 100 + 0.5))
 
 
+def image_info(data: bytes) -> tuple[str, int, int] | None:
+    """('png' or 'jpeg', width, height) read from the image header, or None when it is neither."""
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
+        return "png", int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+    if data[:2] != b"\xff\xd8":
+        return None
+    i = 2
+    while i + 9 < len(data):
+        if data[i] != 0xFF:
+            return None
+        marker, length = data[i + 1], int.from_bytes(data[i + 2:i + 4], "big")
+        # Start-of-frame markers carry the size; C4 (huffman), C8 and CC (arithmetic) are not frames.
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            return "jpeg", int.from_bytes(data[i + 7:i + 9], "big"), int.from_bytes(data[i + 5:i + 7], "big")
+        i += 2 + length
+    return None
+
+
 def with_mods(mods: str | None, args: list) -> list:
     return ["keydown", mods, *args, "keyup", mods] if mods else args
 
@@ -248,7 +266,8 @@ def main() -> int:
                     help="screenshot size in percent of the desktop, 1 to 100 (default 80: 1024x640 of 1280x800). "
                          "Clicks are mapped back to the desktop; 100 sends full size")
     ap.add_argument("--display", default="1280x800", metavar="WxH",
-                    help="the desktop's size, as desktop-up --res started it (default 1280x800)")
+                    help="the desktop's expected size (default 1280x800); the model is told the first "
+                         "screenshot's real size, and a mismatch is reported")
     args = ap.parse_args()
     if not args.png and not 1 <= args.jpeg <= 100:
         ap.error("--jpeg must be 1 to 100")
@@ -265,15 +284,24 @@ def main() -> int:
     room.scale = args.scale
     room.shot_args = ([] if args.png else ["--jpeg", str(args.jpeg)]) + (["--scale", str(args.scale)] if args.scale != 100 else [])
     media_type, ext = ("image/png", "png") if args.png else ("image/jpeg", "jpg")
-    system = SYSTEM.format(width=shot_w, height=shot_h)
     run_dir = Path(args.out) / dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     run_dir.mkdir(parents=True, exist_ok=True)
     shots = 0
+    sizes: list[tuple[int, int]] = []
 
     def keep(b64: str) -> str:
         nonlocal shots
-        (run_dir / f"step-{shots:03d}.{ext}").write_bytes(base64.b64decode(b64))
+        data = base64.b64decode(b64)
+        info = image_info(data)
+        # A desktop image older than `shot --jpeg/--scale` ignores the flags and answers a full-size PNG.
+        # Sent on as image/jpeg it fails at the API, and every click would land 25 percent off.
+        if info is None or info[0] != ext.replace("jpg", "jpeg"):
+            got = info[0] if info else "not an image"
+            raise RuntimeError(f"the room's screenshot is {got}, not {ext}: its desktop image may predate "
+                               f"`shot --jpeg/--scale` and `step`; run with --png --scale 100 --no-one-call-steps")
+        (run_dir / f"step-{shots:03d}.{ext}").write_bytes(data)
         shots += 1
+        sizes.append(info[1:])
         return b64
 
     def snap() -> str:
@@ -297,6 +325,26 @@ def main() -> int:
 
         tools = [{"type": "computer_toolset_20260801", "configs": {"zoom": {"enabled": False}}}]
         messages = [{"role": "user", "content": [{"type": "text", "text": args.task}, image_block(snap(), media_type)]}]
+        # Tell the model the size it really sees: the first screenshot's, not one derived from --display
+        # (a desktop started with another --res differs).
+        system = SYSTEM.format(width=sizes[0][0], height=sizes[0][1])
+        if sizes[0] != (shot_w, shot_h):
+            # Not the size --display and --scale predict: a desktop started with another --res, or an old
+            # image whose shot ignores --scale (with --png it passes the format check). Clicks mapped by
+            # --scale would land off, so read the desktop's size once and map by the real ratio.
+            desk = room.xdo("getdisplaygeometry").split()
+            if len(desk) < 2 or not all(v.isdigit() and int(v) > 0 for v in desk[:2]):
+                raise RuntimeError(f"screenshots are {sizes[0][0]}x{sizes[0][1]}, not {shot_w}x{shot_h}, and "
+                                   f"xdotool getdisplaygeometry gave {' '.join(desk)!r}")
+            dw, dh = int(desk[0]), int(desk[1])
+            rx, ry = sizes[0][0] * 100 / dw, sizes[0][1] * 100 / dh
+            if abs(rx - ry) > 1:
+                raise RuntimeError(f"screenshots are {sizes[0][0]}x{sizes[0][1]} but the desktop is {dw}x{dh}: "
+                                   f"the two sides are not one scale, so clicks cannot be mapped")
+            room.scale = 100 if abs(rx - 100) < 0.5 else rx
+            print(f"note: screenshots are {sizes[0][0]}x{sizes[0][1]}, not the {shot_w}x{shot_h} that --display "
+                  f"{args.display} at --scale {args.scale} gives; the desktop is {dw}x{dh}, so clicks are "
+                  f"mapped at {room.scale:.4g} percent and the model is told the real size", file=sys.stderr)
         for turn in range(1, args.max_turns + 1):
             resp = client.beta.messages.create(
                 model=args.model,
