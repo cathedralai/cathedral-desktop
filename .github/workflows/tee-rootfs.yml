@@ -1,0 +1,70 @@
+# Build the TEE box desktop rootfs (tee/rootfs/build-desktop-rootfs.sh) on a GitHub runner, inside a
+# privileged debian:trixie container (the script needs root on amd64 Debian 13), and keep the outputs
+# as an artifact. The root hash goes on the box's kernel command line (dm-mod.create=), so any change
+# here changes the box's launch fingerprint: compute the new value offline with tee/build/measure from
+# the same kernel, initrd and firmware, then confirm it on an SNP host. This job touches no host of ours.
+# Package versions come from the live Debian mirror, so two builds on different days can differ.
+name: tee-rootfs
+
+on:
+  pull_request:
+    paths:
+      - 'tee/rootfs/**'
+      - 'tee/boxd/**'
+      - 'tee/fixtures/ticket.pub'
+      - 'desktop/**'
+      - '.github/workflows/tee-rootfs.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'tee/rootfs/**'
+      - 'tee/boxd/**'
+      - 'tee/fixtures/ticket.pub'
+      - 'desktop/**'
+      - '.github/workflows/tee-rootfs.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tee-rootfs-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the rootfs in debian:trixie
+        # Same base digest as the room image's Dockerfile (debian:trixie-slim, resolved 2026-11-10).
+        run: |
+          docker run --rm --privileged -v "$PWD:/src" -w /src \
+            debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 \
+            bash tee/rootfs/build-desktop-rootfs.sh /src/rootfs-out
+      - name: Check the outputs and write the summary
+        run: |
+          cd rootfs-out
+          sha256sum -c desktop.sha256
+          root="$(cat desktop.roothash)"
+          [[ "$root" =~ ^[0-9a-f]{64}$ ]] || { echo "bad root hash: $root"; exit 1; }
+          grep -q "^tigervnc-standalone-server" desktop.manifest || { echo "TigerVNC is not in the rootfs"; exit 1; }
+          {
+            echo "### TEE box rootfs at ${GITHUB_SHA:0:12}"
+            echo "- root hash: \`$root\`"
+            echo "- dm-mod.create: \`$(cat desktop.dm-create)\`"
+            echo "- squashfs: $(du -h desktop.squashfs | cut -f1), verity: $(du -h desktop.verity | cut -f1)"
+            echo "- packages: $(wc -l < desktop.manifest)"
+            echo ""
+            echo "The launch fingerprint changes with the root hash. Compute it with tee/build/measure from the"
+            echo "same kernel, initrd and firmware and this dm-mod.create line; confirm it on an SNP host."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tee-rootfs-${{ github.sha }}
+          path: rootfs-out/
+          retention-days: 14
+          if-no-files-found: error

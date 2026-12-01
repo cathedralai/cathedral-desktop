@@ -10,6 +10,10 @@ whole rootfs and the AB#363 fingerprint stays one number.
 bash tee/rootfs/build-desktop-rootfs.sh /work/rootfs-out      # root, amd64 Debian 13, internet
 ```
 
+CI does the same in `.github/workflows/tee-rootfs.yml` (a privileged `debian:trixie-slim` container on a
+GitHub runner) for every change to the rootfs, boxd or `desktop/`, and keeps the outputs as an artifact
+for 14 days. The job summary gives the root hash and the `dm-mod.create` line.
+
 Builds boxd from `tee/boxd`, runs mmdebstrap (trixie, minbase + the desktop packages), installs the
 cathedral-desktop files, renders the wallpaper, makes the squashfs (zstd), formats dm-verity with a
 fixed salt and no superblock, verifies it, and writes `desktop.dm-create`.
