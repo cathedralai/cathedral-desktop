@@ -1,6 +1,8 @@
 """Evidence status must match the outcome of the computer-use loop."""
 
 import base64
+import contextlib
+import io
 import importlib.util
 import json
 import sys
@@ -50,6 +52,8 @@ class FakeRoom:
 
     def xdo(self, *args):
         self.receipts.append({"request_id": f"action-{len(self.receipts)}", "argv": list(args), "rc": 0})
+        if args and args[0] == "getdisplaygeometry":
+            return f"{self.desktop[0]} {self.desktop[1]}\n"
         return "X=5\nY=6\n" if args and args[0] == "getmouselocation" else ""
 
     def step(self, *args):
@@ -426,6 +430,36 @@ class SmallScreenshotTests(unittest.TestCase):
                 patch.object(sys, "argv", args):
             with self.assertRaisesRegex(RuntimeError, "is png, not jpg.*--png --scale 100"):
                 self.agent.main()
+
+    def test_an_old_png_image_that_ignores_scale_maps_clicks_by_the_real_size(self):
+        """--png passes the format check on an image whose shot ignores --scale: full-size screenshots.
+        The agent must read the desktop size and stop scaling clicks, not send (1000,700) to 1250,875."""
+        err = io.StringIO()
+        with patch.object(FakeRoom, "image", lambda self: png_header(1280, 800)), contextlib.redirect_stderr(err):
+            code, sent, room = self.run_with(["--png"])
+        self.assertEqual(code, 0)
+        self.assertIn("Screenshots are 1280x800 pixels", sent[0]["system"])
+        self.assertEqual(room.scale, 100)
+        self.assertIn(["getdisplaygeometry"], [r["argv"] for r in room.receipts])
+        self.assertEqual(self.agent.to_desktop(room, 1000), 1000)
+        self.assertIn("mapped at 100 percent", err.getvalue())
+
+    def test_a_desktop_at_another_size_keeps_the_scale_ratio(self):
+        """shot honours --scale, so the real ratio is --scale: the read must not change the mapping."""
+        with patch.object(FakeRoom, "desktop", (1600, 1000)):
+            _, sent, room = self.run_with([])
+        self.assertIn("Screenshots are 1280x800 pixels", sent[0]["system"])
+        self.assertAlmostEqual(room.scale, 80)
+        self.assertEqual(self.agent.to_desktop(room, 1279), 1599)
+
+    def test_the_expected_size_needs_no_extra_exec(self):
+        _, _, room = self.run_with([])
+        self.assertNotIn(["getdisplaygeometry"], [r["argv"] for r in room.receipts])
+
+    def test_sides_at_different_scales_stop_the_run(self):
+        with patch.object(FakeRoom, "image", lambda self: png_header(1280, 600)):
+            with self.assertRaisesRegex(RuntimeError, "not one scale"):
+                self.run_with(["--png"])
 
     def test_image_info_reads_png_and_jpeg_headers(self):
         self.assertEqual(self.agent.image_info(base64.b64decode(png_header(1280, 800))), ("png", 1280, 800))

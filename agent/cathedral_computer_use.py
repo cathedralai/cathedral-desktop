@@ -254,7 +254,7 @@ def main() -> int:
         if info is None or info[0] != ext.replace("jpg", "jpeg"):
             got = info[0] if info else "not an image"
             raise RuntimeError(f"the room's screenshot is {got}, not {ext}: its desktop image may predate "
-                               f"`shot --jpeg/--scale`; run with --png --scale 100")
+                               f"`shot --jpeg/--scale` and `step`; run with --png --scale 100 --no-one-call-steps")
         (run_dir / f"step-{shots:03d}.{ext}").write_bytes(data)
         shots += 1
         sizes.append(info[1:])
@@ -282,11 +282,25 @@ def main() -> int:
         tools = [{"type": "computer_toolset_20260801", "configs": {"zoom": {"enabled": False}}}]
         messages = [{"role": "user", "content": [{"type": "text", "text": args.task}, image_block(snap(), media_type)]}]
         # Tell the model the size it really sees: the first screenshot's, not one derived from --display
-        # (a desktop started with another --res differs). Clicks are mapped by --scale either way.
+        # (a desktop started with another --res differs).
         system = SYSTEM.format(width=sizes[0][0], height=sizes[0][1])
         if sizes[0] != (shot_w, shot_h):
+            # Not the size --display and --scale predict: a desktop started with another --res, or an old
+            # image whose shot ignores --scale (with --png it passes the format check). Clicks mapped by
+            # --scale would land off, so read the desktop's size once and map by the real ratio.
+            desk = room.xdo("getdisplaygeometry").split()
+            if len(desk) < 2 or not all(v.isdigit() and int(v) > 0 for v in desk[:2]):
+                raise RuntimeError(f"screenshots are {sizes[0][0]}x{sizes[0][1]}, not {shot_w}x{shot_h}, and "
+                                   f"xdotool getdisplaygeometry gave {' '.join(desk)!r}")
+            dw, dh = int(desk[0]), int(desk[1])
+            rx, ry = sizes[0][0] * 100 / dw, sizes[0][1] * 100 / dh
+            if abs(rx - ry) > 1:
+                raise RuntimeError(f"screenshots are {sizes[0][0]}x{sizes[0][1]} but the desktop is {dw}x{dh}: "
+                                   f"the two sides are not one scale, so clicks cannot be mapped")
+            room.scale = 100 if abs(rx - 100) < 0.5 else rx
             print(f"note: screenshots are {sizes[0][0]}x{sizes[0][1]}, not the {shot_w}x{shot_h} that --display "
-                  f"{args.display} at --scale {args.scale} gives; the model is told the real size", file=sys.stderr)
+                  f"{args.display} at --scale {args.scale} gives; the desktop is {dw}x{dh}, so clicks are "
+                  f"mapped at {room.scale:.4g} percent and the model is told the real size", file=sys.stderr)
         for turn in range(1, args.max_turns + 1):
             resp = client.beta.messages.create(
                 model=args.model,
