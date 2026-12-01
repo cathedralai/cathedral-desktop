@@ -10,7 +10,7 @@ not exec, and leaves none. Nothing from the room reaches the model except the sc
 Usage:
   cathedral_computer_use.py --sandbox ID --task "Open a terminal and run uname -a" [--max-turns 40]
                             [--launch "browser https://cathedral.computer"] [--out runs]
-                            [--no-one-call-steps] [--settle-ms 300] [--jpeg 75 | --png] [--scale 80]
+                            [--no-one-call-steps] [--settle auto|MS] [--jpeg 75 | --png] [--scale 80]
 Screenshots: JPEG at quality 75, scaled to 80 percent (1024x640 of a 1280x800 desktop), by default. The
 model gives coordinates in the screenshot's pixels; the agent maps them back to the desktop before xdotool.
 Env:
@@ -50,13 +50,33 @@ SCROLL_BUTTONS = {"up": 4, "down": 5, "left": 6, "right": 7}
 FUSABLE = set(BUTTONS) | {"left_click_drag", "mouse_move", "left_mouse_down", "left_mouse_up", "scroll", "type", "key"}
 
 
+class ExecError(RuntimeError):
+    """An exec that exited non-zero; rc is its exit code."""
+
+    def __init__(self, rc: int, detail: str):
+        super().__init__(f"exec rc={rc}: {detail}")
+        self.rc = rc
+
+
+UNKNOWN_INPUT = "the last action may or may not have happened; check the screen before repeating it"
+
+
+class InputMayHaveHappened(Exception):
+    """A step failed after its input may have been sent. b64 is a fresh screenshot taken after it, or
+    None with shot_error when that screenshot failed too."""
+
+    def __init__(self, b64: str | None, cause: Exception, shot_error: Exception | None = None):
+        super().__init__(f"{UNKNOWN_INPUT} ({cause})")
+        self.b64, self.shot_error = b64, shot_error
+
+
 class Room:
     """A sealed sandbox reached only through ctcli; log exec request IDs for later receipt checks."""
 
     def __init__(self, sandbox_id: str):
         self.id = sandbox_id
         self.receipts: list[dict] = []
-        self.settle_ms = 300
+        self.settle = "auto"  # `step --settle`: auto (wait for a quiet screen) or milliseconds
         self.shot_args: list[str] = []  # e.g. ["--jpeg", "75", "--scale", "80"]; empty means a full-size PNG
         self.scale = 100  # percent: the screenshot the model sees is this much of the desktop
 
@@ -66,7 +86,7 @@ class Room:
         m = re.search(r"exec request id: (\S+)", p.stderr)
         self.receipts.append({"request_id": m.group(1) if m else None, "argv": [str(a) for a in argv], "rc": p.returncode})
         if p.returncode != 0:
-            raise RuntimeError(f"exec rc={p.returncode}: {p.stderr.strip()[-300:]}")
+            raise ExecError(p.returncode, p.stderr.strip()[-300:])
         if not m:
             raise RuntimeError("ctcli returned success without an exec request id")
         return p.stdout
@@ -80,8 +100,29 @@ class Room:
 
     def step(self, *args) -> str:
         """One xdotool call, then the screen once it has settled: the input and the base64 PNG in one
-        receipted exec (the room's `step`). A failed input exits non-zero and prints no screenshot."""
-        return self.exec(["step", "--settle", str(self.settle_ms), *self.shot_args, "--", *args]).strip()
+        receipted exec (the room's `step`). step prints an image only when it exits 0. Exit 2 is a
+        usage error before any input; any other failure may come after the input was sent, so this
+        never repeats it: it waits 300 ms, takes a fresh screenshot and raises InputMayHaveHappened."""
+        try:
+            try:
+                return self.exec(["step", "--settle", self.settle, *self.shot_args, "--", *args]).strip()
+            except ExecError as e:
+                # A desktop image older than `step --settle auto` refuses the flag before it runs the
+                # input (step checks its flags first), so retrying with the fixed wait cannot repeat it.
+                if self.settle != "auto" or "--settle must be" not in str(e):
+                    raise
+                print("room's step has no --settle auto; using a fixed 300 ms wait", file=sys.stderr)
+                self.settle = "300"
+                return self.exec(["step", "--settle", self.settle, *self.shot_args, "--", *args]).strip()
+        except ExecError as e:
+            if e.rc == 2:
+                raise
+            time.sleep(0.3)
+            try:
+                b64 = self.screenshot()
+            except Exception as shot_error:
+                raise InputMayHaveHappened(None, e, shot_error) from e
+            raise InputMayHaveHappened(b64, e) from e
 
 
 def to_desktop(room, v) -> int:
@@ -198,6 +239,12 @@ def image_block(b64: str, media_type: str = "image/png") -> dict:
     return {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": b64}}
 
 
+def settle_value(v: str) -> str:
+    if v == "auto" or (v.isdigit() and int(v) <= 10000):
+        return v
+    raise argparse.ArgumentTypeError("must be auto or milliseconds, 0 to 10000")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sandbox", required=True, help="sealed sandbox id with the desktop running")
@@ -210,8 +257,13 @@ def main() -> int:
                     help="run the last input of a turn and its screenshot as one exec (the room's `step`), "
                          "one round trip per step, not two. On by default; --no-one-call-steps sends the "
                          "input and the screenshot as two execs, for a desktop image without `step`")
-    ap.add_argument("--settle-ms", type=int, default=300,
-                    help="with one-call steps: milliseconds to let the screen settle before the screenshot (0 to 10000)")
+    ap.add_argument("--settle", type=settle_value, default="auto",
+                    help="with one-call steps: how long to wait after the input before the screenshot. auto (the "
+                         "default) waits by input: moves, scrolls, typing and navigation keys 50 ms after the "
+                         "screen's answer stops changing (300 ms when nothing changes), anything else (clicks, "
+                         "Return, shortcuts) at least 300 ms, at most 1 s; a number is a fixed wait in "
+                         "milliseconds (0 to 10000)")
+    ap.add_argument("--settle-ms", dest="settle", type=settle_value, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     fmt = ap.add_mutually_exclusive_group()
     fmt.add_argument("--jpeg", type=int, metavar="Q", default=75,
                      help="JPEG screenshots at quality Q, 1 to 100 (default 75): a fraction of the PNG's bytes")
@@ -233,10 +285,8 @@ def main() -> int:
     # shot scales with ImageMagick's -scale N%, which rounds each side to the nearest pixel.
     shot_w, shot_h = (int(math.floor(int(v) * args.scale / 100 + 0.5)) for v in m.groups())
 
-    if not 0 <= args.settle_ms <= 10000:
-        ap.error("--settle-ms must be 0 to 10000")
     room = Room(args.sandbox)
-    room.settle_ms = args.settle_ms
+    room.settle = args.settle
     room.scale = args.scale
     room.shot_args = ([] if args.png else ["--jpeg", str(args.jpeg)]) + (["--scale", str(args.scale)] if args.scale != 100 else [])
     media_type, ext = ("image/png", "png") if args.png else ("image/jpeg", "jpg")
@@ -342,6 +392,18 @@ def main() -> int:
                     new_receipts = room.receipts[prior_receipts:]
                     request_ids = [entry["request_id"] for entry in new_receipts]
                     print(f"[turn {turn}] {tu.name} {json.dumps(inp)}  exec requests {request_ids}")
+                    write_log()
+                except InputMayHaveHappened as e:  # show the model the screen, stop the batch
+                    failed = True
+                    try:
+                        if e.b64 is None:
+                            raise e.shot_error
+                        content = [{"type": "text", "text": UNKNOWN_INPUT}, image_block(keep(e.b64), media_type)]
+                    except Exception as shot_error:  # never a bare error: the warning goes with it
+                        content = [{"type": "text", "text": f"{UNKNOWN_INPUT}. The screenshot after it failed too: "
+                                                            f"{type(shot_error).__name__}: {shot_error}"[:500]}]
+                    results.append({**base, "content": content})
+                    print(f"[turn {turn}] {tu.name} {json.dumps(inp)}: {e}", file=sys.stderr)
                     write_log()
                 except Exception as e:  # report to the model, stop the batch
                     failed = True

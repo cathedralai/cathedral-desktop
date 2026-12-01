@@ -58,7 +58,7 @@ class FakeRoom:
 
     def step(self, *args):
         self.receipts.append({"request_id": f"step-{len(self.receipts)}", "argv": list(args), "rc": 0,
-                              "settle_ms": getattr(self, "settle_ms", None)})
+                              "settle": getattr(self, "settle", None)})
         return self.image()
 
 
@@ -146,7 +146,7 @@ class AgentLoopStatusTests(unittest.TestCase):
         code, log = self.run_loop([turn, done], max_turns=2)
         self.assertEqual(code, 0)
         self.assertEqual([e["request_id"] for e in log["execs"]], ["shot-0", "step-1"])
-        self.assertEqual(log["execs"][1]["settle_ms"], 300)
+        self.assertEqual(log["execs"][1]["settle"], "auto")
         self.assertEqual(self.shots_written(), ["step-000.jpg", "step-001.jpg"])
 
     def test_no_one_call_steps_keeps_two_execs(self):
@@ -165,7 +165,7 @@ class AgentLoopStatusTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual([e["request_id"] for e in log["execs"]], ["shot-0", "step-1"])
         self.assertEqual(log["execs"][1]["argv"], ["mousemove", 15, 43, "click", "--delay", 0, 1])
-        self.assertEqual(log["execs"][1]["settle_ms"], 120)
+        self.assertEqual(log["execs"][1]["settle"], "120")
         # The fused screenshot is kept on disk like any other: the first look plus the step.
         self.assertEqual(self.shots_written(), ["step-000.jpg", "step-001.jpg"])
 
@@ -197,12 +197,30 @@ class AgentLoopStatusTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual([e["request_id"] for e in log["execs"]], ["shot-0", "action-1", "shot-2"])
 
-    def test_a_failed_fused_step_is_reported_and_no_screenshot_is_attached(self):
-        class FailingStep(FakeRoom):
-            def step(self, *args):
-                self.receipts.append({"request_id": f"step-{len(self.receipts)}", "argv": list(args), "rc": 3})
-                raise RuntimeError("exec rc=3: step: the input failed")
-        seen = {}
+    def failing_step_turn(self, rc, shot_fails_after=False):
+        """A turn whose click step exits rc, through the real Room.step; returns the tool result the model
+        gets next, the execs in order, and the sleeps the agent took."""
+        agent = self.agent
+
+        shots = []
+
+        class StepFails(agent.Room):
+            desktop, image = FakeRoom.desktop, FakeRoom.image  # shots in the format and size asked for
+
+            def exec(self, argv, timeout=40):
+                argv = [str(a) for a in argv]
+                failed = argv[0] == "step"
+                self.receipts.append({"request_id": f"r-{len(self.receipts)}", "argv": argv, "rc": rc if failed else 0})
+                if failed:
+                    raise agent.ExecError(rc, "step: failed")
+                if shot_fails_after and "step" in [e["argv"][0] for e in self.receipts]:
+                    self.receipts[-1]["rc"] = 1
+                    raise agent.ExecError(1, "shot: capture failed")
+                shots.append(self.image())
+                return shots[-1] + "\n"
+
+        seen, sleeps = {}, []
+
         def create(**kwargs):
             seen.setdefault("calls", []).append(list(kwargs["messages"]))  # a copy: the loop keeps appending
             return next(calls)
@@ -211,18 +229,127 @@ class AgentLoopStatusTests(unittest.TestCase):
         calls = iter([turn, done])
         client = types.SimpleNamespace(beta=types.SimpleNamespace(messages=types.SimpleNamespace(create=create)))
         args = ["cathedral_computer_use.py", "--sandbox", "r", "--task", "t", "--max-turns", "2", "--out", self.tmp.name]
-        with patch.object(self.agent, "Room", FailingStep), patch.object(
+        with patch.object(self.agent, "Room", StepFails), patch.object(
             self.agent.anthropic, "Anthropic", return_value=client, create=True
-        ), patch.object(sys, "argv", args):
+        ), patch.object(self.agent.time, "sleep", sleeps.append), patch.object(sys, "argv", args), patch("sys.stderr"):
             self.agent.main()
-        result = seen["calls"][1][-1]["content"][0]
+        run_dir = next(Path(self.tmp.name).iterdir())
+        execs = [e["argv"][0] for e in json.loads((run_dir / "receipts.json").read_text())["execs"]]
+        return seen["calls"][1][-1]["content"][0], execs, sleeps, shots
+
+    def assert_fresh_screenshot(self, rc):
+        """Any step failure but usage may come after the input was sent: never repeat it; wait 300 ms,
+        take a fresh screenshot (no input) and show it to the model with the warning."""
+        result, execs, sleeps, shots = self.failing_step_turn(rc)
+        self.assertNotIn("is_error", result)
+        self.assertEqual([c["type"] for c in result["content"]], ["text", "image"])
+        self.assertEqual(result["content"][0]["text"], self.agent.UNKNOWN_INPUT)
+        self.assertEqual(result["content"][1]["source"]["data"], shots[-1])
+        self.assertEqual(execs, ["shot", "step", "shot"])  # the step once, then a shot with no input
+        self.assertEqual(sleeps, [0.3])
+        self.assertEqual(self.shots_written(), ["step-000.jpg", "step-001.jpg"])
+
+    def test_step_exit_1_shows_a_fresh_screenshot(self):
+        self.assert_fresh_screenshot(1)
+
+    def test_step_exit_3_shows_a_fresh_screenshot(self):
+        self.assert_fresh_screenshot(3)
+
+    def test_step_exit_4_shows_a_fresh_screenshot(self):
+        self.assert_fresh_screenshot(4)
+
+    def test_a_failed_fresh_screenshot_still_carries_the_warning(self):
+        result, execs, sleeps, _ = self.failing_step_turn(4, shot_fails_after=True)
+        self.assertEqual([c["type"] for c in result["content"]], ["text"])
+        text = result["content"][0]["text"]
+        self.assertTrue(text.startswith(self.agent.UNKNOWN_INPUT), text)
+        self.assertIn("shot: capture failed", text)
+        self.assertEqual(execs, ["shot", "step", "shot"])  # the input is still not repeated
+        self.assertEqual(sleeps, [0.3])
+        self.assertEqual(self.shots_written(), ["step-000.jpg"])
+
+    def test_step_usage_error_is_a_plain_error_with_no_screenshot(self):
+        result, execs, sleeps, _ = self.failing_step_turn(2)
         self.assertTrue(result["is_error"])
-        self.assertEqual([c["type"] for c in result["content"]], ["text"])  # the error, and no image
+        self.assertEqual([c["type"] for c in result["content"]], ["text"])
+        self.assertIn("exec rc=2", result["content"][0]["text"])
+        self.assertEqual(execs, ["shot", "step"])
+        self.assertEqual(sleeps, [])
         self.assertEqual(self.shots_written(), ["step-000.jpg"])
 
     def test_settle_ms_out_of_range_is_refused(self):
         with self.assertRaises(SystemExit):
             self.run_loop([], extra=("--settle-ms", "20000"))
+
+    def click_turn(self, extra=()):
+        turn = types.SimpleNamespace(stop_reason="tool_use", content=[self.tool("c1", "left_click", coordinate=[12, 34])])
+        done = types.SimpleNamespace(stop_reason="end_turn", content=[])
+        code, log = self.run_loop([turn, done], max_turns=2, extra=extra)
+        self.assertEqual(code, 0)
+        return log["execs"][1]["settle"]
+
+    def test_settle_is_auto_by_default(self):
+        self.assertEqual(self.click_turn(), "auto")
+
+    def test_settle_takes_a_fixed_wait(self):
+        self.assertEqual(self.click_turn(("--settle", "0")), "0")
+
+    def test_settle_takes_the_top_of_the_range(self):
+        self.assertEqual(self.click_turn(("--settle", "10000")), "10000")
+
+    def test_settle_ms_still_works(self):
+        """Old commands keep working: --settle-ms is the fixed wait it always was."""
+        self.assertEqual(self.click_turn(("--settle-ms", "250")), "250")
+
+    def test_bad_settle_is_refused(self):
+        for bad in ("10001", "-1", "fast", "", "1.5"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                self.run_loop([], extra=("--settle", bad))
+
+    def test_old_step_without_auto_falls_back_to_a_fixed_wait(self):
+        """A room whose step predates --settle auto refuses the flag before the input; the agent retries
+        once with 300 ms and keeps that for the rest of the run."""
+        room = self.agent.Room("r")
+        calls = []
+
+        def fake_exec(argv, timeout=40):
+            calls.append(list(argv))
+            if argv[2] == "auto":
+                raise self.agent.ExecError(2, "step: --settle must be milliseconds, 0 to 10000")
+            return PNG + "\n"
+
+        room.exec = fake_exec
+        with patch("sys.stderr"):
+            self.assertEqual(room.step("click", 1), PNG)
+            self.assertEqual(room.step("click", 1), PNG)
+        self.assertEqual([c[:3] for c in calls], [["step", "--settle", "auto"], ["step", "--settle", "300"], ["step", "--settle", "300"]])
+
+    def test_other_step_failures_are_not_retried(self):
+        """The input is never sent twice: a failed step is followed only by a screenshot."""
+        room = self.agent.Room("r")
+        calls = []
+
+        def fake_exec(argv, timeout=40):
+            calls.append(list(argv))
+            if argv[0] == "step":
+                raise self.agent.ExecError(4, "step: settle ended with exit 6; the input may have been sent")
+            return PNG + "\n"
+
+        room.exec = fake_exec
+        with patch.object(self.agent.time, "sleep"), self.assertRaises(self.agent.InputMayHaveHappened) as caught:
+            room.step("click", 1)
+        self.assertEqual([c[0] for c in calls], ["step", "shot"])
+        self.assertEqual(caught.exception.b64, PNG)
+
+    def test_a_usage_error_after_the_old_step_fallback_stays_an_error(self):
+        room = self.agent.Room("r")
+
+        def fake_exec(argv, timeout=40):
+            raise self.agent.ExecError(2, "step: --settle must be auto or milliseconds, 0 to 10000")
+
+        room.exec = fake_exec
+        with patch("sys.stderr"), self.assertRaises(self.agent.ExecError):
+            room.step("click", 1)
 
     def test_api_error_keeps_log_incomplete(self):
         def fail(**_kwargs):
@@ -329,7 +456,7 @@ class JpegOptionTests(unittest.TestCase):
         room.shot_args = ["--jpeg", "70"]
         room.screenshot()
         room.step("click", 1)
-        self.assertEqual(seen, [["shot", "--b64", "--jpeg", "70"], ["step", "--settle", "300", "--jpeg", "70", "--", "click", 1]])
+        self.assertEqual(seen, [["shot", "--b64", "--jpeg", "70"], ["step", "--settle", "auto", "--jpeg", "70", "--", "click", 1]])
 
     def test_a_room_alone_sends_no_flags(self):
         room, seen = self.agent.Room("r"), []

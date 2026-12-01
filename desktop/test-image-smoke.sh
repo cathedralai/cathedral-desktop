@@ -135,8 +135,199 @@ loc="$(x env DISPLAY=:1 xdotool getmouselocation 2>/dev/null)"
 case "$loc" in *"x:321 y:222"*) lok=1 ;; *) lok=0 ;; esac
 if [ "$sm" = ffd8 ] && [ "$ss" -gt 1000 ] && [ "$lok" = 1 ]; then ok "step did the input and returned a JPEG ($ss bytes) in one call"; else bad "step: magic=$sm size=$ss pointer=$loc"; fi
 out="$(x step -- no-such-xdotool-command 2>/dev/null)"; rc=$?
-if [ "$rc" = 3 ] && [ -z "$out" ]; then ok "step prints no screenshot when the input fails (exit 3)"; else bad "step with a bad input: exit $rc, ${#out} bytes printed"; fi
+# xdotool started, so the input may have been sent: 4 (look before repeating), and no image.
+if [ "$rc" = 4 ] && [ -z "$out" ]; then ok "step prints no screenshot when the input fails (exit 4)"; else bad "step with a bad input: exit $rc, ${#out} bytes printed"; fi
 x step --settle abc >/dev/null 2>&1; [ $? = 2 ] && ok "step refuses a bad --settle" || bad "step accepted a bad --settle"
+# settle: what `step --settle auto` runs the input through. It baselines the screen before the input,
+# then waits by rule: a press (buttons 1 to 3, Return) never returns before 300 ms; other input returns 50 ms
+# after the screen's answer stops changing, or at 300 ms with no change; never more than 1 s. Times are taken
+# inside the room, so docker exec start-up is not counted. Small X clients the checks run in the room
+# (python3 and libX11 are in the image), each with a grey 320x200 window at 700,450:
+#   draw.py SECONDS        repaints every 10 ms (the screen never goes quiet)
+#   react.py DELAY_MS SEC  turns magenta, then cyan, DELAY_MS after each pointer move
+#   ui.py SECONDS          a button (not managed by the window manager, so it stays at 700,450 and keeps the
+#                          keyboard): a press turns it olive, a release yellow, both at once, and the page
+#                          (magenta) comes 200 ms after the release, as a link shows :active, fires on
+#                          release and paints its page after the network; a key or a move repaints at once
+docker exec -i "$cid" sh -c 'cat > /tmp/xlib.py' <<'PY'
+import ctypes
+x = ctypes.CDLL("libX11.so.6")
+P, U, I = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int
+x.XOpenDisplay.restype, x.XOpenDisplay.argtypes = P, [ctypes.c_char_p]
+x.XDefaultRootWindow.restype, x.XDefaultRootWindow.argtypes = U, [P]
+x.XCreateSimpleWindow.restype = U
+x.XCreateSimpleWindow.argtypes = [P, U, I, I, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, U, U]
+x.XMapRaised.argtypes = [P, U]
+x.XDefaultGC.restype, x.XDefaultGC.argtypes = P, [P, I]
+x.XSetForeground.argtypes = [P, P, U]
+x.XFillRectangle.argtypes = [P, U, P, I, I, ctypes.c_uint, ctypes.c_uint]
+for f in ("XFlush", "XPending", "XConnectionNumber"):
+    getattr(x, f).argtypes = [P]
+x.XNextEvent.argtypes = [P, P]
+x.XSelectInput.argtypes = [P, U, ctypes.c_long]
+x.XSetInputFocus.argtypes = [P, U, I, U]
+R = ctypes.POINTER(U); N = ctypes.POINTER(I)
+x.XQueryPointer.argtypes = [P, U, R, R, N, N, N, N, ctypes.POINTER(ctypes.c_uint)]
+class Attrs(ctypes.Structure):  # XSetWindowAttributes
+    _fields_ = [("background_pixmap", U), ("background_pixel", U), ("border_pixmap", U), ("border_pixel", U),
+                ("bit_gravity", I), ("win_gravity", I), ("backing_store", I), ("backing_planes", U),
+                ("backing_pixel", U), ("save_under", I), ("event_mask", ctypes.c_long),
+                ("do_not_propagate_mask", ctypes.c_long), ("override_redirect", I), ("colormap", U), ("cursor", U)]
+x.XChangeWindowAttributes.argtypes = [P, U, U, ctypes.POINTER(Attrs)]
+d = x.XOpenDisplay(b":1")
+root = x.XDefaultRootWindow(d)
+gc = x.XDefaultGC(d, 0)
+def window(mask=0, override=False):
+    w = x.XCreateSimpleWindow(d, root, 700, 450, 320, 200, 0, 0, 0x808080)
+    if override:
+        x.XChangeWindowAttributes(d, w, 1 << 9, ctypes.byref(Attrs(override_redirect=1)))  # CWOverrideRedirect
+    if mask:
+        x.XSelectInput(d, w, mask)
+    x.XMapRaised(d, w)
+    x.XFlush(d)
+    return w
+def fill(w, colour):
+    x.XSetForeground(d, gc, colour)
+    x.XFillRectangle(d, w, gc, 0, 0, 320, 200)
+    x.XFlush(d)
+def pointer():
+    r, c, a, b, e, f, m = U(), U(), I(), I(), I(), I(), ctypes.c_uint()
+    x.XQueryPointer(d, root, r, c, a, b, e, f, m)
+    return a.value, b.value
+PY
+docker exec -i "$cid" sh -c 'cat > /tmp/draw.py' <<'PY'
+import sys, time
+sys.path.insert(0, "/tmp")
+from xlib import window, fill
+w = window()
+end, i = time.monotonic() + float(sys.argv[1]), 0
+while time.monotonic() < end:
+    fill(w, (i * 0x0a0703) & 0xFFFFFF)
+    i += 1
+    time.sleep(0.01)
+PY
+docker exec -i "$cid" sh -c 'cat > /tmp/react.py' <<'PY'
+import sys, time
+sys.path.insert(0, "/tmp")
+from xlib import window, fill, pointer
+w = window()
+delay, end = int(sys.argv[1]) / 1000.0, time.monotonic() + float(sys.argv[2])
+last, n = pointer(), 0
+while time.monotonic() < end:
+    p = pointer()
+    if p != last:
+        last = p
+        time.sleep(delay)
+        fill(w, (0xFF00FF, 0x00FFFF)[n % 2])
+        n += 1
+    time.sleep(0.002)
+PY
+docker exec -i "$cid" sh -c 'cat > /tmp/ui.py' <<'PY'
+import ctypes, select, sys, time
+sys.path.insert(0, "/tmp")
+from xlib import x, d, window, fill
+w = window(mask=1 | 4 | 8 | 64, override=True)  # KeyPress, ButtonPress, ButtonRelease, PointerMotion
+x.XSetInputFocus(d, w, 2, 0)  # RevertToParent, CurrentTime
+x.XFlush(d)
+ev, fd = ctypes.create_string_buffer(192), x.XConnectionNumber(d)
+end, page, n = time.monotonic() + float(sys.argv[1]), None, 0
+while time.monotonic() < end:
+    while x.XPending(d) > 0:
+        x.XNextEvent(d, ev)
+        kind = ctypes.c_int.from_buffer(ev).value
+        if kind == 4:  # ButtonPress: :active at once
+            fill(w, 0x808000)
+        elif kind == 5:  # ButtonRelease: the click fires, repaints at once, its page 200 ms later
+            fill(w, 0xFFFF00)
+            page = time.monotonic() + 0.2
+        elif kind in (2, 6):  # KeyPress, MotionNotify: answered at once
+            n += 1
+            fill(w, (0x00FF00, 0x0000FF)[n % 2])
+    if page is not None and time.monotonic() >= page:
+        fill(w, 0xFF00FF)
+        page = None
+    wake = min(end, page) if page is not None else end
+    select.select([fd], [], [], max(0.0, min(wake - time.monotonic(), 0.05)))
+PY
+st="$(x bash -c 's=$(date +%s%N); settle --verbose 2>&1; echo "rc=$? ms=$(( ($(date +%s%N) - s) / 1000000 ))"' 2>/dev/null)"
+src="$(echo "$st" | sed -n 's/^rc=\([0-9]*\) ms=.*/\1/p')"; sms="$(echo "$st" | sed -n 's/^rc=[0-9]* ms=\([0-9]*\)$/\1/p')"
+# Nothing changes, so the floor (result=floor); a clock or a caret that blinks would end it as quiet sooner.
+case "$st" in *"result=floor"*|*"result=quiet"*) fl=1 ;; *) fl=0 ;; esac
+if [ "$src" = 0 ] && [ "$fl" = 1 ] && [ "$sms" -lt 1200 ] 2>/dev/null; then ok "settle on an idle desktop returns in $sms ms ($(echo "$st" | head -1))"; else bad "settle on an idle desktop: $st"; fi
+# The screen never goes quiet: settle must wait to its cap, not return early.
+busy="$(x bash -c 'export DISPLAY=:1; python3 -IS /tmp/draw.py 3 & sleep 1; settle --verbose 2>&1; wait' 2>&1)"
+case "$busy" in *"result=cap"*) ok "settle waits to its cap while a window keeps drawing ($busy)" ;; *) bad "settle while a window keeps drawing said '$busy', want result=cap" ;; esac
+x settle --quiet abc >/dev/null 2>&1; [ $? = 2 ] && ok "settle refuses a bad flag" || bad "settle accepted a bad flag"
+# The answer comes late (a link whose page paints after the network): the window turns magenta 200 ms after
+# the pointer moves. step must not return the old screen. Full-size PNG so the colour is exact.
+late="$(x bash -c 'export DISPLAY=:1; python3 -IS /tmp/react.py 200 4 & sleep 1
+  shot >/dev/null 2>&1; magick /work/screen.png -format %c histogram:info:- | grep -qi "#FF00FF" && echo "magenta-before"
+  step --settle auto -- mousemove_relative 3 0 2>/tmp/step.err | tr -d "\n" | base64 -d > /tmp/late.png
+  echo "rc=${PIPESTATUS[0]}"; cat /tmp/step.err
+  magick /tmp/late.png -format %c histogram:info:- | grep -qi "#FF00FF" && echo "magenta-after"; wait' 2>&1)"
+lms="$(echo "$late" | sed -n 's/.*settle_ms=\([0-9]*\).*/\1/p' | head -1)"; lev="$(echo "$late" | sed -n 's/.*damage_events=\([0-9]*\).*/\1/p' | head -1)"
+case "$late" in *magenta-before*) lb=1 ;; *) lb=0 ;; esac
+case "$late" in *magenta-after*) la=1 ;; *) la=0 ;; esac
+if [ "$lb" = 0 ] && [ "$la" = 1 ] && [ "${lms:-0}" -ge 200 ] && [ "${lev:-0}" -ge 1 ]; then
+  ok "step --settle auto waits for a paint 200 ms after the input ($(echo "$late" | grep settle_ms))"
+else bad "step --settle auto missed a paint 200 ms after the input: $(echo "$late" | tr '\n' ' ')"; fi
+x step --settle auto --jpeg 60 --scale 50 -- mousemove 333 244 2>/dev/null | tr -d '\n' | base64 -d > /tmp/smoke-auto.jpg 2>/dev/null
+am="$(head -c 2 /tmp/smoke-auto.jpg | od -An -tx1 | tr -d ' \n')"; loc="$(x env DISPLAY=:1 xdotool getmouselocation 2>/dev/null)"
+case "$loc" in *"x:333 y:244"*) alok=1 ;; *) alok=0 ;; esac
+if [ "$am" = ffd8 ] && [ "$alok" = 1 ]; then ok "step --settle auto did the input and returned a JPEG"; else bad "step --settle auto: magic=$am pointer=$loc"; fi
+nw="$(x bash -c 's=$(date +%s%N); step --settle auto -- >/dev/null 2>/tmp/nw.err; echo "rc=$? ms=$(( ($(date +%s%N) - s) / 1000000 ))"; cat /tmp/nw.err' 2>&1)"
+case "$nw" in "rc=0 "*) [ -z "$(echo "$nw" | sed 1d)" ] && nwok=1 || nwok=0 ;; *) nwok=0 ;; esac
+if [ "$nwok" = 1 ]; then ok "step --settle auto with no input does not wait ($(echo "$nw" | head -1))"; else bad "step --settle auto with no input: $nw"; fi
+out="$(x step --settle auto -- no-such-xdotool-command 2>/dev/null)"; rc=$?
+if [ "$rc" = 4 ] && [ -z "$out" ]; then ok "step --settle auto prints no screenshot when the input fails (exit 4)"; else bad "step --settle auto with a bad input: exit $rc, ${#out} bytes printed"; fi
+# A capture that fails must fail the call and print nothing, never an earlier screenshot: scrot and
+# import that always fail, after a good shot has left /work/screen.png behind. step has sent its input
+# by then, so it exits 4.
+cap="$(x bash -c 'shot >/dev/null 2>&1; mkdir -p /tmp/nocap; for t in scrot import; do printf "#!/bin/sh\nexit 1\n" > /tmp/nocap/$t; chmod +x /tmp/nocap/$t; done
+  PATH=/tmp/nocap:$PATH shot --b64 >/tmp/cap.out 2>/dev/null; echo "shot rc=$? bytes=$(wc -c < /tmp/cap.out)"
+  PATH=/tmp/nocap:$PATH step --settle 0 -- mousemove_relative 1 0 >/tmp/cap.out 2>/dev/null; echo "step rc=$? bytes=$(wc -c < /tmp/cap.out)"' 2>&1 | tr '\n' ' ')"
+case "$cap" in "shot rc=1 bytes=0 step rc=4 bytes=0 ") ok "a failed capture prints no image ($cap)" ;; *) bad "a failed capture: $cap" ;; esac
+# Exit 3 only when nothing can have been sent: here xdotool (and settle) cannot be found at all.
+ns="$(x bash -c 'p=$(command -v step); for s in auto 300; do PATH=/nonexistent "$p" --settle $s -- key a >/tmp/ns.out 2>/dev/null; echo "$s rc=$? bytes=$(wc -c < /tmp/ns.out)"; done' 2>&1 | tr '\n' ' ')"
+case "$ns" in "auto rc=3 bytes=0 300 rc=3 bytes=0 ") ok "step exits 3 with no image when xdotool cannot start ($ns)" ;; *) bad "step when xdotool cannot start: $ns" ;; esac
+# A click whose page comes late: the button repaints at once (press and release) and turns magenta 200 ms
+# after the release. The fixed 300 ms wait catches the page, so auto must too: not stop at the repaint.
+pr="$(x bash -c 'export DISPLAY=:1; python3 -IS /tmp/ui.py 4 & sleep 1
+  shot >/dev/null 2>&1; magick /work/screen.png -format %c histogram:info:- | grep -qi "#FF00FF" && echo "magenta-before"
+  step --settle auto -- mousemove 860 550 click --delay 0 1 2>/tmp/step.err | tr -d "\n" | base64 -d > /tmp/press.png
+  cat /tmp/step.err
+  magick /tmp/press.png -format %c histogram:info:- | grep -qi "#FF00FF" && echo "magenta-after"; wait' 2>&1)"
+pms="$(echo "$pr" | sed -n 's/.*settle_ms=\([0-9]*\).*/\1/p' | head -1)"
+case "$pr" in *magenta-before*) pb=1 ;; *) pb=0 ;; esac
+case "$pr" in *magenta-after*) pa=1 ;; *) pa=0 ;; esac
+case "$pr" in *rule=press*) prl=1 ;; *) prl=0 ;; esac
+if [ "$pb" = 0 ] && [ "$pa" = 1 ] && [ "$prl" = 1 ] && [ "${pms:-0}" -ge 300 ]; then
+  ok "step --settle auto waits past an instant :active repaint for a page 200 ms after a click ($(echo "$pr" | grep settle_ms))"
+else bad "step --settle auto returned before the page after a click: $(echo "$pr" | tr '\n' ' ')"; fi
+# The same with the release as its own step (the agent sends left_mouse_up alone; links fire on release).
+up="$(x bash -c 'export DISPLAY=:1; python3 -IS /tmp/ui.py 4 & sleep 1
+  xdotool mousemove 860 550 mousedown 1; sleep 0.3
+  shot >/dev/null 2>&1; magick /work/screen.png -format %c histogram:info:- | grep -qi "#FF00FF" && echo "magenta-before"
+  step --settle auto -- mouseup 1 2>/tmp/step.err | tr -d "\n" | base64 -d > /tmp/up.png
+  cat /tmp/step.err
+  magick /tmp/up.png -format %c histogram:info:- | grep -qi "#FF00FF" && echo "magenta-after"; wait' 2>&1)"
+ums="$(echo "$up" | sed -n 's/.*settle_ms=\([0-9]*\).*/\1/p' | head -1)"
+case "$up" in *magenta-before*) ub=1 ;; *) ub=0 ;; esac
+case "$up" in *magenta-after*) ua=1 ;; *) ua=0 ;; esac
+case "$up" in *rule=press*) url=1 ;; *) url=0 ;; esac
+if [ "$ub" = 0 ] && [ "$ua" = 1 ] && [ "$url" = 1 ] && [ "${ums:-0}" -ge 300 ]; then
+  ok "step --settle auto waits for a page 200 ms after a mouseup step ($(echo "$up" | grep settle_ms))"
+else bad "step --settle auto returned before the page after a mouseup step: $(echo "$up" | tr '\n' ' ')"; fi
+# Medians against the old fixed wait, by kind of input: a click on the button (press rule), a navigation
+# key and typed text it answers at once (fast rule), and a move nothing answers (fast rule, floor).
+x bash -c 'export DISPLAY=:1; setsid python3 -IS /tmp/ui.py 120 >/dev/null 2>&1 < /dev/null & sleep 1'
+pair() { echo "auto $(med step --settle auto --jpeg 60 --scale 50 -- "$@") ms, 300 $(med step --settle 300 --jpeg 60 --scale 50 -- "$@") ms"; }
+m_click="$(pair mousemove 860 550 click --delay 0 1)"
+m_key="$(pair key Down)"
+m_type="$(pair type --delay 12 -- ab)"
+x pkill -f /tmp/ui.py >/dev/null 2>&1; sleep 0.5
+m_idle="$(pair mousemove_relative 1 0)"
+echo "info median of 15, in the room, $SERVER under $RUNTIME: click $m_click; key $m_key; type $m_type; idle (nothing answers) $m_idle"
 two() { x bash -c 'for i in $(seq 15); do s=$(date +%s%N); env DISPLAY=:1 xdotool mousemove 200 300 click 1 >/dev/null 2>&1; shot --jpeg 60 --scale 50 >/dev/null 2>&1; e=$(date +%s%N); echo $(( (e-s)/1000000 )); done | sort -n | sed -n 8p'; }
 echo "info median of 15, in the room, $SERVER under $RUNTIME: click then screenshot as two commands $(two) ms; step --settle 0 (one command) $(med step --settle 0 --jpeg 60 --scale 50 -- mousemove 200 300 click 1) ms. Through the API each command is also one exec round trip, which this does not measure"
 # Asking for the other display server on a running desktop must refuse and leave everything as it was.
