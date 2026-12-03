@@ -36,13 +36,15 @@ probe() { # name file args...: run the in-room probe, keep its JSON, fail on a f
 }
 jget() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get(sys.argv[2]))' "$OUT/$1.json" "$2"; }
 
-# 1. Cold start: host time from docker run to the first full frame, three times.
+# 1. Cold start: host time from docker run to a painted desktop (first-frame returns once painted), three times.
 for i in 1 2 3; do
   t0=$(now)
   start_room "$C-cold$i"
   docker exec "$C-cold$i" desktop-bench first-frame --timeout 60 > "$OUT/cold$i.json" || { cat "$OUT/cold$i.json"; fail "first frame, cold run $i"; }
   t1=$(now)
-  echo "cold run $i: docker run to first frame $(elapsed_ms "$t0" "$t1") ms; $(cat "$OUT/cold$i.json")"
+  echo "cold run $i: docker run to painted desktop $(elapsed_ms "$t0" "$t1") ms; $(cat "$OUT/cold$i.json")"
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("painted",{}).get("ok") else 1)' "$OUT/cold$i.json" \
+    || fail "the desktop never painted, cold run $i"
   echo "$(elapsed_ms "$t0" "$t1")" > "$OUT/cold$i.host_ms"
   docker rm -f "$C-cold$i" >/dev/null
 done
@@ -111,7 +113,7 @@ docker rm -f "$C" >/dev/null
   echo "| check | value |"
   echo "|---|---|"
   for i in 1 2 3; do
-    echo "| cold $i: docker run to first frame | $(cat "$OUT/cold$i.host_ms") ms (supervisor start to frame $(jget "cold$i" start_to_frame_ms) ms) |"
+    echo "| cold $i: docker run to painted desktop | $(cat "$OUT/cold$i.host_ms") ms (supervisor start to first frame $(jget "cold$i" start_to_frame_ms) ms, to painted $(jget "cold$i" start_to_painted_ms) ms) |"
   done
   echo "| supervisor start to ready | $(jget first-frame start_to_ready_ms) ms |"
   echo "| docker exec python3 dial | $(tr '\n' ' ' < "$OUT/dial.txt") |"

@@ -5,8 +5,9 @@ Runs inside a bench desktop room as root, through the hotel exec API or `docker 
 Each command prints one JSON object on stdout and exits 0 when its check passed.
 
   state                           the supervisor's state and step times
-  first-frame [--timeout S]       wait for the VNC port, then read the first full frame (Tight, as noVNC asks)
-  pixels                          one raw frame: distinct colours and non-background pixels (CI check)
+  first-frame [--timeout S]       wait for the VNC port, read the first full frame (Tight, as noVNC asks), then
+                                  poll raw frames until the desktop is painted (at least 3 colours)
+  pixels [--timeout S]            poll raw frames until one has at least 3 colours (CI check)
   chromium [--timeout S]          start Chromium on workspace 2 at a local page; time to the page's load beacon
   load --mode scroll|drag         scroll Chromium or drag a window over VNC while pulling updates as a viewer
                                   does; frame times, bandwidth and CPU per process group
@@ -406,30 +407,59 @@ def cmd_first_frame(a):
         "t_frame": t_frame,
         "supervisor": sup,
     }
+    # The first frame can be the bare output (one colour) before swaybg, waybar and foot draw. "Painted" is
+    # the first full frame with at least 3 colours: what a viewer would show as a desktop.
+    if a.painted_timeout > 0:
+        paint = wait_painted(a.port, a.painted_timeout)
+        doc["painted"] = paint
+        doc["frame_to_painted_ms"] = ms(paint["t"] - t_frame)  # on a timeout: the time spent waiting
     if "mono_start" in sup:
         doc["start_to_frame_ms"] = ms(t_frame - sup["mono_start"])
+        if doc.get("painted", {}).get("ok"):
+            doc["start_to_painted_ms"] = ms(doc["painted"]["t"] - sup["mono_start"])
         if "vnc_greeting" in sup:
             doc["start_to_ready_ms"] = ms(sup["vnc_greeting"] - sup["mono_start"])
     return emit(doc)
 
 
-def cmd_pixels(a):
-    rfb = RFB(a.port)
-    try:
-        rfb.set_encodings([0])
-        rfb.request(incremental=False)
-        fb = bytearray(rfb.w * rfb.h * 4)
-        rfb.read_update(raw_into=fb)
-    finally:
-        rfb.close()
+def sample_frame(fb):
+    """Colours seen at every 7th pixel of a raw frame, and how many samples are not the background."""
     colours, other = set(), 0
     for i in range(0, len(fb), 4 * 7):
         px = bytes(fb[i:i + 3])
         colours.add(px)
         if px != BACKGROUND:
             other += 1
-    doc = {"w": rfb.w, "h": rfb.h, "sampled_colours": len(colours), "sampled_non_background": other}
-    return emit(doc, len(colours) >= 3 and other > 0)
+    return len(colours), other
+
+
+def wait_painted(port, timeout, interval=0.05):
+    """Poll full raw frames until one has at least 3 colours. Return the last sample and when it was read."""
+    begin = now()
+    rfb = RFB(port, timeout=5.0)
+    try:
+        rfb.set_encodings([0])
+        fb = bytearray(rfb.w * rfb.h * 4)
+        polls = 0
+        while True:
+            polls += 1
+            rfb.request(incremental=False)
+            rfb.read_update(raw_into=fb)
+            t = now()
+            colours, other = sample_frame(fb)
+            ok = colours >= 3 and other > 0
+            if ok or t - begin >= timeout:
+                return {"ok": ok, "t": t, "polls": polls, "sampled_colours": colours,
+                        "sampled_non_background": other, "w": rfb.w, "h": rfb.h}
+            time.sleep(interval)
+    finally:
+        rfb.close()
+
+
+def cmd_pixels(a):
+    paint = wait_painted(a.port, a.timeout)
+    doc = {k: paint[k] for k in ("w", "h", "sampled_colours", "sampled_non_background", "polls")}
+    return emit(doc, paint["ok"])
 
 
 class Beacon(http.server.BaseHTTPRequestHandler):
@@ -727,8 +757,11 @@ def main():
     sub.add_parser("state").set_defaults(fn=cmd_state)
     s = sub.add_parser("first-frame")
     s.add_argument("--timeout", type=float, default=60.0)
+    s.add_argument("--painted-timeout", type=float, default=30.0, help="0: skip the painted check")
     s.set_defaults(fn=cmd_first_frame)
-    sub.add_parser("pixels").set_defaults(fn=cmd_pixels)
+    s = sub.add_parser("pixels")
+    s.add_argument("--timeout", type=float, default=30.0)
+    s.set_defaults(fn=cmd_pixels)
     s = sub.add_parser("chromium")
     s.add_argument("--timeout", type=float, default=90.0)
     s.set_defaults(fn=cmd_chromium)

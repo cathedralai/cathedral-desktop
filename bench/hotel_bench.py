@@ -17,6 +17,8 @@ Legs (value, unit):
   first_frame    create request sent to the first full VNC frame read in the room, ms (host clock; an upper
                  bound: it includes the probe's own exec). detail has the room's own split (supervisor start
                  to ready, start to frame) on the room's clock
+  painted        create request sent to the first full frame with at least 3 colours (background, bar or a
+                 window drawn), ms, host clock; the first frame can be the bare output before anything draws
   dial           `python3 -c <connect 127.0.0.1:5900, read the RFB greeting>` through the exec API, ms: the
                  shape of the hotel's port-socket dial (docker exec -i <room> python3 -c <relay>)
   chromium       Chromium start to its page's load beacon, in the room, ms
@@ -297,7 +299,7 @@ class Bench:
         sid = doc["id"]
         self.live.add(sid)
         try:
-            ff, ex, _ = self.hotel.probe(sid, ["first-frame", "--timeout", "60"], timeout=90)
+            ff, ex, _ = self.hotel.probe(sid, ["first-frame", "--timeout", "60", "--painted-timeout", "30"], timeout=120)
         except (RuntimeError, OSError, http.client.HTTPException) as exc:
             ff, ex = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}, {}
         return sid, t0, took, ff, ex, now()
@@ -325,12 +327,18 @@ class Bench:
 
     # ------------------------------------------------------------ legs
     def pull(self):
-        doc, took = self.hotel.must("POST", "/v1/images/prefetch", {"images": [self.a.image]}, timeout=900.0)
+        """Prefetch the image. Return False when the hotel could not pull it (then no room can start)."""
+        try:
+            doc, took = self.hotel.must("POST", "/v1/images/prefetch", {"images": [self.a.image]}, timeout=900.0)
+        except (RuntimeError, OSError, http.client.HTTPException) as exc:
+            self.rows.add("-", "pull", 1, False, None, "s", {"error": f"{type(exc).__name__}: {exc}"})
+            return False
         images = ((doc.get("result") or {}).get("images") or [{}])
         info = images[0] if images else {}
         self.rows.add("-", "pull", 1, doc.get("status") not in ("failed", "error"), round(took, 2), "s",
                       {"size_mib": round(int(info.get("size_bytes") or 0) / 1048576, 1),
                        "digest": info.get("digest"), "status": doc.get("status")})
+        return doc.get("status") not in ("failed", "error")
 
     def cold(self, size, i):
         sid = None
@@ -338,13 +346,21 @@ class Bench:
             sid, t0, create_s, ff, ex, t_ff = self.create_ready(size)
             self.rows.add(size, "create", i, True, ms(create_s), "ms", {"sid": sid})
             frame = ff.get("frame") or {}
-            self.rows.add(size, "first_frame", i, bool(ff.get("ok")), ms(t_ff - t0), "ms", {
-                "create_ms": ms(create_s), "probe_exec_hotel_ms": ex.get("duration_ms"),
+            paint = ff.get("painted") or {}
+            # The probe returns after the painted check, so the host time to the first frame is the host total
+            # less the time the probe spent past the frame (both on the room's clock).
+            host_total = ms(t_ff - t0)
+            host_frame = round(host_total - (ff.get("frame_to_painted_ms") or 0), 1)
+            self.rows.add(size, "first_frame", i, bool(ff.get("ok")), host_frame, "ms", {
+                "create_ms": ms(create_s), "host_to_probe_exit_ms": host_total, "probe_exec_hotel_ms": ex.get("duration_ms"),
                 "start_to_ready_ms": ff.get("start_to_ready_ms"), "start_to_frame_ms": ff.get("start_to_frame_ms"),
                 "probe_wait_ms": ff.get("probe_wait_ms"), "frame_bytes": frame.get("bytes"),
                 "w": frame.get("w"), "h": frame.get("h"), "error": ff.get("error")})
             if not ff.get("ok"):
                 return
+            self.rows.add(size, "painted", i, bool(paint.get("ok")), host_total, "ms", {
+                "start_to_painted_ms": ff.get("start_to_painted_ms"), "frame_to_painted_ms": ff.get("frame_to_painted_ms"),
+                "polls": paint.get("polls"), "sampled_colours": paint.get("sampled_colours")})
 
             _, true_took = self.hotel.exec(sid, ["true"], 30)
             for k in (1, 2, 3):
@@ -652,8 +668,9 @@ def main():
         log(f"deleting a bench room left by an earlier run: {sid}")
         bench.remove("-", sid)
     try:
-        if "pull" in legs:
-            bench.pull()
+        if "pull" in legs and not bench.pull():
+            log("the hotel could not pull the image: no room is started")
+            sizes = []
         for size in sizes:
             if "cold" in legs:
                 for i in range(1, a.cold + 1):
