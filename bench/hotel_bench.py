@@ -677,17 +677,34 @@ def bench_room(room, a):
     return labels.get("bench") == "m-s" or (a.via == "broker" and labels.get("broker_guest") == a.bench_guest)
 
 
+def find_hotel(doc, name):
+    """The first dict in a broker answer whose id is the hotel's (the answer's nesting differs by route)."""
+    if isinstance(doc, dict):
+        if doc.get("id") == name:
+            return doc
+        doc = list(doc.values())
+    if isinstance(doc, list):
+        for x in doc:
+            hit = find_hotel(x, name)
+            if hit is not None:
+                return hit
+    return None
+
+
 def broker_reach(a, api):
-    """The broker's view of the bench hotel for the bench guest's key, or SystemExit."""
-    status, doc, _ = api.call("GET", "/v1/broker/hotels", timeout=30.0)
+    """The broker's capacity entry for the bench hotel, as the bench guest sees it, or SystemExit.
+
+    GET /v1/broker/capacity lists, per hotel the key reaches, reserved_for, admission and guest_port_ws
+    (broker/capacity.go capacityDoc); a guest's GET /v1/broker/hotels does not carry guest_port_ws.
+    """
+    status, doc, _ = api.call("GET", "/v1/broker/capacity", timeout=30.0)
     if status != 200:
-        raise SystemExit(f"GET /v1/broker/hotels with the bench guest key answered {status}")
-    listed = doc.get("hotels", doc) if isinstance(doc, dict) else doc
-    mine = [h for h in (listed or []) if isinstance(h, dict) and a.expect_hotel in (h.get("id"), h.get("name"))]
-    if not mine:
+        raise SystemExit(f"GET /v1/broker/capacity with the bench guest key answered {status}")
+    mine = find_hotel(doc, a.expect_hotel)
+    if mine is None:
         raise SystemExit(f"the bench guest does not reach {a.expect_hotel} through the broker (join and fence first)")
-    return {k: mine[0].get(k) for k in ("id", "name", "guest_port_ws", "reserved_for", "admission", "ok", "slots",
-                                        "sealed", "drain")}
+    return {k: mine.get(k) for k in ("id", "class", "up", "drain", "reserved_for", "admission", "guest_port_ws",
+                                     "free_rooms", "slots")}
 
 
 def preflight(a, hotel):
@@ -769,6 +786,8 @@ def self_test():
     assert g["cathedral-a"]["mem_current"] == "1048576" and "guest" in g, g
     b = Bench(argparse.Namespace(guest_ssh=""), None, None, {})
     assert b.guest_detail(g["cathedral-a"]) == {"cg_mem_current_mib": 1.0, "cg_anon_mib": 0.0, "rss_mib": 2.0, "cg_procs": "2"}
+    cap = {"hotels": [{"id": "nc-sealed-4"}, {"id": "nc-miner-test", "guest_port_ws": 1, "reserved_for": "bench-ms"}]}
+    assert find_hotel(cap, "nc-miner-test")["guest_port_ws"] == 1 and find_hotel(cap, "x") is None
     print("self-test ok")
 
 
