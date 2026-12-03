@@ -507,11 +507,18 @@ class Bench:
                     time.sleep(2)
             o, c = result.get(open_sid, {}), result.get(closed_sid, {})
             after, _ = self.net(open_sid, self.a.egress_ip, wait=5)
-            self.rows.add(size, "egress_restart", k, restarted and bool(after.get("ok")), o.get("longest_gap_ms"), "ms", {
+            closed_after, _ = self.net(closed_sid, self.a.egress_ip, expect_fail=True)
+            # Isolation is the point: the sample passes only with both watchers' results, the internet room
+            # back on line, and not one connect from the deny_all room during or after the restart.
+            deny_connects = (c["attempts"] - c.get("failures", 0)) if c.get("attempts") else None
+            ok = (restarted and bool(o.get("attempts")) and bool(after.get("ok"))
+                  and deny_connects == 0 and bool(closed_after.get("ok")))
+            self.rows.add(size, "egress_restart", k, ok, o.get("longest_gap_ms"), "ms", {
                 "unit": EGRESS_UNIT, "restart_rc": r.returncode, "open_failures": o.get("failures"),
                 "open_attempts": o.get("attempts"), "open_ok_after": bool(after.get("ok")),
-                "deny_room_connects": (c.get("attempts") or 0) - (c.get("failures") or 0) if c else None,
-                "error": (r.stderr or "").strip()[-200:]})
+                "deny_room_attempts": c.get("attempts"), "deny_room_connects": deny_connects,
+                "deny_room_denied_after": bool(closed_after.get("ok")),
+                "watchers": f"open={bool(o)},deny={bool(c)}", "error": (r.stderr or "").strip()[-200:]})
         except (RuntimeError, OSError, http.client.HTTPException, ValueError, subprocess.SubprocessError) as exc:
             self.rows.add(size, "egress_restart", k, False, None, "ms", {"error": f"{type(exc).__name__}: {exc}"})
         finally:
