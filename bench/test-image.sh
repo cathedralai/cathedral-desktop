@@ -54,22 +54,28 @@ start_room "$C"
 wait_ready "$C" || fail "the supervisor never wrote ready"
 probe "$C" state state
 docker exec "$C" sh -c 'command -v python3' >/dev/null || fail "python3 is not on PATH"
-# Every listener on the VNC port is on 127.0.0.1 (0100007F in /proc/net/tcp); none on another address.
+# Every listener on the VNC port (5900, 170C) and the WebSocket port (6080, 17C0) is on 127.0.0.1
+# (0100007F in /proc/net/tcp); none on another address.
 docker exec "$C" python3 -c '
 import sys
 rows = [l.split() for l in open("/proc/net/tcp").read().splitlines()[1:]]
-vnc = [r[1] for r in rows if r[3] == "0A" and r[1].endswith(":170C")]
-print("VNC listeners:", vnc)
-sys.exit(0 if vnc and all(a == "0100007F:170C" for a in vnc) else 1)' || fail "wayvnc is not on 127.0.0.1 only"
+ok = True
+for port in ("170C", "17C0"):
+    got = [r[1] for r in rows if r[3] == "0A" and r[1].endswith(":" + port)]
+    print("listeners on", int(port, 16), got)
+    ok = ok and bool(got) and all(a == "0100007F:" + port for a in got)
+sys.exit(0 if ok else 1)' || fail "wayvnc or websockify is not on 127.0.0.1 only"
+probe "$C" ws-dial ws-dial
 probe "$C" first-frame first-frame
 probe "$C" pixels pixels
-# The hotel dials a guest port with `docker exec -i <room> python3 -c <relay>` under runsc: time the same shape.
-for i in 1 2 3; do
+# The hotel's port socket dials the guest with `docker exec -i <room> python3 -c <relay>` and needs the guest's
+# 101 (cathedral/guest_port_ws.py). Time the same shape: docker exec, a python3 start, a WebSocket upgrade on
+# 127.0.0.1:6080 to the 101 and the RFB greeting frame. Runner numbers; the hotel's own is bench step 1.
+for i in 1 2 3 4 5; do
   t0=$(now)
-  docker exec -i "$C" python3 -c 'import socket; s=socket.create_connection(("127.0.0.1",5900),5); assert s.recv(12).startswith(b"RFB 003.")' \
-    || fail "docker exec python3 dial"
+  docker exec -i "$C" desktop-bench ws-dial > "$OUT/ws-exec$i.json" || { cat "$OUT/ws-exec$i.json"; fail "docker exec ws-dial"; }
   t1=$(now)
-  echo "dial $i: $(elapsed_ms "$t0" "$t1") ms" | tee -a "$OUT/dial.txt"
+  echo "exec + upgrade to 101 $i: $(elapsed_ms "$t0" "$t1") ms (in room: 101 at $(jget "ws-exec$i" upgrade_ms) ms)" | tee -a "$OUT/dial.txt"
 done
 probe "$C" chromium chromium
 sleep 5  # Chromium's own start-up work settles
@@ -116,7 +122,7 @@ docker rm -f "$C" >/dev/null
     echo "| cold $i: docker run to painted desktop | $(cat "$OUT/cold$i.host_ms") ms (supervisor start to first frame $(jget "cold$i" start_to_frame_ms) ms, to painted $(jget "cold$i" start_to_painted_ms) ms) |"
   done
   echo "| supervisor start to ready | $(jget first-frame start_to_ready_ms) ms |"
-  echo "| docker exec python3 dial | $(tr '\n' ' ' < "$OUT/dial.txt") |"
+  echo "| docker exec + WebSocket upgrade to 101 (hotel relay shape) | $(cut -d' ' -f6-7 "$OUT/dial.txt" | tr '\n' ' ') |"
   echo "| Chromium ready | $(jget chromium ready_ms) ms (window $(jget chromium window_ms) ms) |"
   for m in scroll drag; do
     echo "| $m: fps, frame p50/p95, Mbit/s, room CPU | $(jget "load-$m" fps), $(jget "load-$m" frame_ms_p50)/$(jget "load-$m" frame_ms_p95) ms, $(jget "load-$m" mbit_s), $(jget "load-$m" cpu_room_pct)% ($(jget "load-$m" method)) |"

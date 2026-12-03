@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 """M-S bench on one sealed hotel (AB#894). Runs on the hotel's HOST, as root, started by the operator.
 
-It talks only to that hotel's API (http://<SEALED_GUEST_IP>:18090, the receipts front) with the hotel key
-named by sealed.env (SEALED_API_KEY_FILE). The key is read from its file and never printed. It calls no
-broker and no Cathedral API. It refuses to run unless the guest's attested binding names --expect-hotel and
-the hotel holds no room but its own. Every room it makes has the label bench=m-s and is deleted before it
-exits, also on Ctrl-C.
+--via hotel (default): rooms are made through that hotel's own API (http://<SEALED_GUEST_IP>:18090, the
+receipts front) with the hotel key named by sealed.env (SEALED_API_KEY_FILE). No broker is called.
+--via broker: rooms are made through the broker on this host (--broker-url, loopback) with the bench guest's
+key (--guest-key-file), so the port socket runs the broker's path too. The hotel's own API is still read for
+its attestation and /room/health. Keys are read from their files and never printed. It calls no Cathedral
+API. It refuses to run unless the guest's attested binding names --expect-hotel and the hotel holds no room
+but the bench's. Every room it makes is deleted before it exits, also on Ctrl-C.
+
+Bench step 1 is the port socket (--legs upgrade, first by default; spec 2b r3 section 5.2): GET
+/v1/sandboxes/<id>/ports/6080/ws with an RFC 6455 upgrade, timed from the TCP connect to the 101, n of at
+least 25 per size. Kill line: p50 over 250 ms or max over 400 ms (or any dial that fails). On a kill the run
+writes the verdict row, deletes its rooms, runs no other leg and exits 3.
 
 Output: one TSV row per sample in --out (columns below), and a run record in <out>.run.json.
 
@@ -13,6 +20,9 @@ Output: one TSV row per sample in --out (columns below), and a run record in <ou
 
 Legs (value, unit):
   pull           prefetch of the image, s
+  upgrade        port socket: TCP connect to the 101 from the hotel (or broker), ms; detail: connect, the first
+                 WebSocket frame (the RFB greeting from websockify in the room), via, room, dial number
+  upgrade_verdict  per size: p50 of the upgrade samples, ms; detail: n, p95, max, kill (the 5.2 line)
   create         create request to the hotel's answer, ms
   first_frame    create request sent to the first full VNC frame read in the room, ms (host clock; an upper
                  bound: it includes the probe's own exec). detail has the room's own split (supervisor start
@@ -35,16 +45,21 @@ Legs (value, unit):
 """
 
 import argparse
+import base64
+import hashlib
 import http.client
 import json
 import os
 import shlex
+import socket
 import statistics
+import struct
 import subprocess
 import sys
 import threading
 import time
 import uuid
+from urllib.parse import urlsplit
 
 COLUMNS = ["run_id", "utc", "hotel", "image", "size", "leg", "sample", "ok", "value", "unit", "detail"]
 SIZES = {
@@ -58,6 +73,9 @@ SUPERVISOR = ["/usr/local/bin/desktop-supervisor"]
 DIAL = ("import socket,time;t=time.monotonic();s=socket.create_connection(('127.0.0.1',5900),5);"
         "g=s.recv(12);print(round((time.monotonic()-t)*1000,1),g[:11].decode())")
 EGRESS_UNIT = "room-sealed-egress.service"
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+# Spec 2b r3 section 5.2: bench step 1 and its kill line.
+KILL_P50_MS, KILL_MAX_MS, KILL_MIN_N = 250.0, 400.0, 25
 # Egress restart leg: watcher length, head start before the restart, the restart's own limit, and the watch time
 # that must remain after the restart command returns (so the outage and the recovery are both seen).
 WATCH_S, LEAD_S, RESTART_TIMEOUT_S, RECOVER_S = 120, 5, 60, 20
@@ -171,6 +189,69 @@ class Hotel:
             doc = {"raw": raw[:300].decode(errors="replace")}
         return resp.status, doc, took
 
+    def port_ws(self, sid, port, timeout=10.0):
+        """GET /v1/sandboxes/<sid>/ports/<port>/ws as a WebSocket client: times to the 101 and the first frame."""
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = (f"GET /v1/sandboxes/{sid}/ports/{port}/ws HTTP/1.1\r\nHost: {self.host}:{self.port}\r\n"
+               "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+               f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nX-Guest-Target: /\r\n"
+               f"Authorization: Bearer {self._key}\r\n\r\n")
+        begin = now()
+        s = socket.create_connection((self.host, self.port), timeout=timeout)
+        try:
+            t_conn = now()
+            s.sendall(req.encode())
+            buf = b""
+            while b"\r\n\r\n" not in buf and len(buf) < 65536:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            t_head = now()
+            head, _, rest = buf.partition(b"\r\n\r\n")
+            status_line = head.split(b"\r\n", 1)[0].decode("latin-1")
+            parts = status_line.split(" ")
+            status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+            doc = {"status": status, "connect_ms": ms(t_conn - begin), "head_ms": ms(t_head - begin),
+                   "receipt": b"x-room-receipt:" in head.lower()}
+            if status != 101:
+                try:
+                    err = json.loads(rest.decode() or "{}").get("error")
+                except ValueError:
+                    err = rest[:200].decode("latin-1")
+                doc["error"] = err if isinstance(err, (str, type(None))) else json.dumps(err)[:200]
+                return doc
+            accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+            doc["accept_ok"] = f"sec-websocket-accept: {accept}".lower().encode() in head.lower()
+            while len(rest) < 2:
+                chunk = s.recv(4096)
+                if not chunk:
+                    return doc
+                rest += chunk
+            n, hdr = rest[1] & 0x7F, 2
+            if n == 126:
+                hdr = 4
+            elif n == 127:
+                hdr = 10
+            while len(rest) < hdr:
+                rest += s.recv(4096)
+            n = struct.unpack(">H", rest[2:4])[0] if hdr == 4 else struct.unpack(">Q", rest[2:10])[0] if hdr == 10 else n
+            while len(rest) < hdr + n:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                rest += chunk
+            doc["first_frame_ms"] = ms(now() - begin)
+            doc["rfb"] = rest[hdr:hdr + 8] == b"RFB 003."
+            try:  # a masked close frame, code 1000, so both relays end the session at once
+                mask = os.urandom(4)
+                s.sendall(bytes([0x88, 0x82]) + mask + bytes(b ^ mask[i] for i, b in enumerate(b"\x03\xe8")))
+            except OSError:
+                pass
+            return doc
+        finally:
+            s.close()
+
     def must(self, method, path, body=None, timeout=120.0, ok=(200, 201, 202, 204)):
         status, doc, took = self.call(method, path, body, timeout)
         if status not in ok:
@@ -264,9 +345,12 @@ def parse_guest(text):
 
 
 class Bench:
-    def __init__(self, a, hotel, rows, run):
+    def __init__(self, a, hotel, rows, run, api=None):
+        # hotel: the hotel's own API (attestation, /room/health). api: where rooms are made (the hotel or the broker).
         self.a, self.hotel, self.rows, self.run = a, hotel, rows, run
+        self.api = api or hotel
         self.live = set()
+        self.killed = None
 
     # ------------------------------------------------------------ helpers
     def guest(self, names):
@@ -298,18 +382,18 @@ class Bench:
     def create_ready(self, size, network="deny_all", ttl=3600):
         """Create a room and wait for its first frame. Return (sid, t0, create s, first-frame result, end)."""
         t0 = now()
-        doc, took = self.hotel.create(self.a.image, size, network, self.a.start, ttl)
+        doc, took = self.api.create(self.a.image, size, network, self.a.start, ttl)
         sid = doc["id"]
         self.live.add(sid)
         try:
-            ff, ex, _ = self.hotel.probe(sid, ["first-frame", "--timeout", "60", "--painted-timeout", "30"], timeout=120)
+            ff, ex, _ = self.api.probe(sid, ["first-frame", "--timeout", "60", "--painted-timeout", "30"], timeout=120)
         except (RuntimeError, OSError, http.client.HTTPException) as exc:
             ff, ex = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}, {}
         return sid, t0, took, ff, ex, now()
 
     def remove(self, size, sid, sample=None):
         try:
-            _, took = self.hotel.delete(sid)
+            _, took = self.api.delete(sid)
             if sample is not None:
                 self.rows.add(size, "delete", sample, True, ms(took), "ms")
         except (RuntimeError, OSError, http.client.HTTPException) as exc:
@@ -325,14 +409,14 @@ class Bench:
             args.append("--expect-fail")
         if wait:
             args += ["--wait", str(wait)]
-        res, _, took = self.hotel.probe(sid, args, timeout=60)
+        res, _, took = self.api.probe(sid, args, timeout=60)
         return res, took
 
     # ------------------------------------------------------------ legs
     def pull(self):
         """Prefetch the image. Return False when the hotel could not pull it (then no room can start)."""
         try:
-            doc, took = self.hotel.must("POST", "/v1/images/prefetch", {"images": [self.a.image]}, timeout=900.0)
+            doc, took = self.api.must("POST", "/v1/images/prefetch", {"images": [self.a.image]}, timeout=900.0)
         except (RuntimeError, OSError, http.client.HTTPException) as exc:
             self.rows.add("-", "pull", 1, False, None, "s", {"error": f"{type(exc).__name__}: {exc}"})
             return False
@@ -365,22 +449,22 @@ class Bench:
                 "start_to_painted_ms": ff.get("start_to_painted_ms"), "frame_to_painted_ms": ff.get("frame_to_painted_ms"),
                 "polls": paint.get("polls"), "sampled_colours": paint.get("sampled_colours")})
 
-            _, true_took = self.hotel.exec(sid, ["true"], 30)
+            _, true_took = self.api.exec(sid, ["true"], 30)
             for k in (1, 2, 3):
-                doc, took = self.hotel.exec(sid, ["python3", "-c", DIAL], 30)
+                doc, took = self.api.exec(sid, ["python3", "-c", DIAL], 30)
                 out = (doc.get("stdout") or "").split()
                 self.rows.add(size, "dial", f"{i}.{k}", doc.get("exit_code") == 0, ms(took), "ms", {
                     "exec_hotel_ms": doc.get("duration_ms"), "in_room_connect_ms": out[0] if out else None,
                     "greeting": out[1] if len(out) > 1 else None, "exec_true_ms": ms(true_took)})
 
-            ch, _, ch_took = self.hotel.probe(sid, ["chromium", "--timeout", "90"], timeout=150)
+            ch, _, ch_took = self.api.probe(sid, ["chromium", "--timeout", "90"], timeout=150)
             self.rows.add(size, "chromium", i, bool(ch.get("ok")), ch.get("ready_ms"), "ms", {
                 "window_ms": ch.get("window_ms"), "host_exec_ms": ms(ch_took), "error": ch.get("error")})
             if ch.get("ok"):
                 time.sleep(self.a.settle)
                 for mode in ("scroll", "drag"):
                     with CpuSampler(self.hotel) as cpu:
-                        ld, _, _ = self.hotel.probe(
+                        ld, _, _ = self.api.probe(
                             sid, ["load", "--mode", mode, "--seconds", str(self.a.load_seconds)],
                             timeout=int(self.a.load_seconds) + 90)
                     d = {k: ld.get(k) for k in ("fps", "frame_ms_p95", "frame_ms_max", "mbit_s", "cpu_room_pct",
@@ -388,7 +472,7 @@ class Bench:
                     d.update(cpu.summary())
                     self.rows.add(size, mode, i, bool(ld.get("ok")), ld.get("frame_ms_p50"), "ms", d)
 
-                mem, _, _ = self.hotel.probe(sid, ["mem"], timeout=60)
+                mem, _, _ = self.api.probe(sid, ["mem"], timeout=60)
                 d = {"room_used_mib": round(mem.get("used_kb", 0) / 1024, 1),
                      "room_rss_total_mib": round(mem.get("rss_total_kb", 0) / 1024, 1),
                      "room_rss_kb": mem.get("rss_kb")}
@@ -404,16 +488,65 @@ class Bench:
             if sid:
                 self.remove(size, sid, i)
 
+    def upgrade(self, size):
+        """Bench step 1: n port socket upgrades on fresh rooms, then the 5.2 verdict for this size."""
+        values, failed = [], 0
+        for r in range(1, self.a.upgrade_rooms + 1):
+            sid = None
+            try:
+                sid, _, _, ff, _, _ = self.create_ready(size)
+                if not ff.get("ok"):
+                    raise RuntimeError(f"the room never showed a frame: {ff.get('error')}")
+                for k in range(1, self.a.upgrade_dials + 1):
+                    try:
+                        d = self.api.port_ws(sid, self.a.ws_port, timeout=10.0)
+                    except OSError as exc:
+                        d = {"status": 0, "error": f"{type(exc).__name__}: {exc}"}
+                    ok = d.get("status") == 101 and bool(d.get("rfb"))
+                    d.update({"via": self.a.via, "room": r, "dial": k, "sid": sid})
+                    self.rows.add(size, "upgrade", f"{r}.{k}", ok, d.get("head_ms"), "ms", d)
+                    if ok:
+                        values.append(d["head_ms"])
+                    else:
+                        failed += 1
+                    time.sleep(self.a.upgrade_gap)
+            except (RuntimeError, OSError, http.client.HTTPException, KeyError, ValueError) as exc:
+                failed += 1
+                self.rows.add(size, "upgrade", f"{r}.0", False, None, "ms",
+                              {"via": self.a.via, "room": r, "error": f"{type(exc).__name__}: {exc}"})
+            finally:
+                if sid:
+                    self.remove(size, sid)
+        vals = sorted(values)
+        p50 = statistics.median(vals) if vals else None
+        p95 = vals[min(len(vals) - 1, max(0, -(-95 * len(vals) // 100) - 1))] if vals else None
+        mx = vals[-1] if vals else None
+        reasons = []
+        if failed:
+            reasons.append(f"{failed} dial(s) failed")
+        if p50 is not None and p50 > self.a.kill_p50_ms:
+            reasons.append(f"p50 {p50:g} ms over {self.a.kill_p50_ms:g}")
+        if mx is not None and mx > self.a.kill_max_ms:
+            reasons.append(f"max {mx:g} ms over {self.a.kill_max_ms:g}")
+        if not vals:
+            reasons.append("no sample")
+        self.rows.add(size, "upgrade_verdict", "all", not reasons, p50, "ms", {
+            "n": len(vals), "failed": failed, "p95": p95, "max": mx, "via": self.a.via,
+            "kill_line": f"p50>{self.a.kill_p50_ms:g} or max>{self.a.kill_max_ms:g}", "n_min": KILL_MIN_N,
+            "n_ok": len(vals) >= KILL_MIN_N, "kill": bool(reasons), "why": "; ".join(reasons)})
+        if reasons:
+            self.killed = f"{size}: " + "; ".join(reasons)
+
     def egress(self, size, i, sid):
         deny, _ = self.net(sid, self.a.egress_ip, expect_fail=True)
-        doc, put_took = self.hotel.network(sid, "internet")
+        doc, put_took = self.api.network(sid, "internet")
         on_ip, _ = self.net(sid, self.a.egress_ip, wait=10)
         on_dns, _ = self.net(sid, self.a.egress_host, wait=10)
         self.rows.add(size, "egress_on", i, bool(on_ip.get("ok") and deny.get("ok")), ms(put_took), "ms", {
             "denied_before": bool(deny.get("ok")), "connect_after_put_ms": on_ip.get("to_result_ms"),
             "attempts": on_ip.get("attempts"), "dns_connect_ok": bool(on_dns.get("ok")),
             "policy": doc.get("network") or doc.get("policy"), "error": on_ip.get("error")})
-        _, off_took = self.hotel.network(sid, "deny_all")
+        _, off_took = self.api.network(sid, "deny_all")
         off, _ = self.net(sid, self.a.egress_ip, expect_fail=True)
         self.rows.add(size, "egress_off", i, bool(off.get("ok")), ms(off_took), "ms",
                       {"denied_after": bool(off.get("ok"))})
@@ -434,7 +567,7 @@ class Bench:
                     self.remove(size, sid)
                     continue
                 if self.a.idle_chromium:
-                    self.hotel.probe(sid, ["chromium", "--timeout", "90"], timeout=150)
+                    self.api.probe(sid, ["chromium", "--timeout", "90"], timeout=150)
                 rooms.append(sid)
             if not rooms:
                 return
@@ -462,8 +595,8 @@ class Bench:
             "images_mib": round((live.get("images_bytes") or 0) / 1048576, 1)})
         guest = self.guest([f"cathedral-{sid}" for sid in rooms])
         for i, sid in enumerate(rooms, 1):
-            mem, _, _ = self.hotel.probe(sid, ["mem"], timeout=60)
-            state, _, _ = self.hotel.probe(sid, ["state"], timeout=60)
+            mem, _, _ = self.api.probe(sid, ["mem"], timeout=60)
+            state, _, _ = self.api.probe(sid, ["state"], timeout=60)
             d = {"idle_h": idle_h, "state": state.get("state"), "sid": sid,
                  "room_used_mib": round(mem.get("used_kb", 0) / 1024, 1),
                  "room_rss_total_mib": round(mem.get("rss_total_kb", 0) / 1024, 1), "room_rss_kb": mem.get("rss_kb"),
@@ -487,7 +620,7 @@ class Bench:
             rooms.append(open_sid)
             closed_sid = self.create_ready(size)[0]
             rooms.append(closed_sid)
-            self.hotel.network(open_sid, "internet")
+            self.api.network(open_sid, "internet")
             ok, _ = self.net(open_sid, self.a.egress_ip, wait=10)
             if not ok.get("ok"):
                 raise RuntimeError(f"the open room has no egress before the restart: {ok.get('error')}")
@@ -497,7 +630,7 @@ class Bench:
                      "--out", "/tmp/netwatch.json"]
             t_watch = now()
             for sid in rooms:
-                self.hotel.must("POST", f"/v1/sandboxes/{sid}/processes", {"cmd": watch}, timeout=60.0)
+                self.api.must("POST", f"/v1/sandboxes/{sid}/processes", {"cmd": watch}, timeout=60.0)
             time.sleep(LEAD_S)
             argv = shlex.split(self.a.guest_ssh) + ["systemctl", "restart", EGRESS_UNIT]
             t_r0 = now()
@@ -509,7 +642,7 @@ class Bench:
             result = {}
             for sid in rooms:
                 for _ in range(30):
-                    doc, _ = self.hotel.exec(sid, ["cat", "/tmp/netwatch.json"], 30)
+                    doc, _ = self.api.exec(sid, ["cat", "/tmp/netwatch.json"], 30)
                     if doc.get("exit_code") == 0:
                         result[sid] = json.loads(doc.get("stdout") or "{}")
                         break
@@ -538,6 +671,25 @@ class Bench:
                 self.remove(size, sid)
 
 
+def bench_room(room, a):
+    """A room on the hotel that is the bench's own: its label, or (via the broker) the bench guest's."""
+    labels = room.get("labels") or {}
+    return labels.get("bench") == "m-s" or (a.via == "broker" and labels.get("broker_guest") == a.bench_guest)
+
+
+def broker_reach(a, api):
+    """The broker's view of the bench hotel for the bench guest's key, or SystemExit."""
+    status, doc, _ = api.call("GET", "/v1/broker/hotels", timeout=30.0)
+    if status != 200:
+        raise SystemExit(f"GET /v1/broker/hotels with the bench guest key answered {status}")
+    listed = doc.get("hotels", doc) if isinstance(doc, dict) else doc
+    mine = [h for h in (listed or []) if isinstance(h, dict) and a.expect_hotel in (h.get("id"), h.get("name"))]
+    if not mine:
+        raise SystemExit(f"the bench guest does not reach {a.expect_hotel} through the broker (join and fence first)")
+    return {k: mine[0].get(k) for k in ("id", "name", "guest_port_ws", "reserved_for", "admission", "ok", "slots",
+                                        "sealed", "drain")}
+
+
 def preflight(a, hotel):
     status, att, _ = hotel.call("GET", "/room/attestation", auth=False, timeout=30.0)
     if status != 200:
@@ -549,8 +701,11 @@ def preflight(a, hotel):
     health = hotel.health()
     if not health:
         raise SystemExit("/room/health did not answer 200 with the key from sealed.env")
+    if "upgrade" in a.legs.split(",") and int(health.get("guest_port_ws") or 0) < 1:
+        raise SystemExit("the hotel does not advertise guest_port_ws in /room/health: its kit has no port socket "
+                         "(merged 30 Nov); build the kit from main first")
     rooms = hotel.rooms()
-    foreign = [r.get("id") for r in rooms if (r.get("labels") or {}).get("bench") != "m-s"]
+    foreign = [r.get("id") for r in rooms if not bench_room(r, a)]
     if foreign:
         raise SystemExit(f"the hotel holds {len(foreign)} room(s) that are not the bench's: refusing to run")
     return {
@@ -626,7 +781,20 @@ def main():
     p.add_argument("--image", help="the bench image, by digest (repo@sha256:...)")
     p.add_argument("--out", help="TSV file (appended)")
     p.add_argument("--sizes", default="1x4,2x8")
-    p.add_argument("--legs", default="pull,cold,idle", help="any of pull,cold,idle,egress-restart")
+    p.add_argument("--legs", default="pull,upgrade,cold,idle",
+                   help="any of pull,upgrade,cold,idle,egress-restart; upgrade (bench step 1) always runs first")
+    p.add_argument("--via", choices=("hotel", "broker"), default="hotel",
+                   help="make rooms through the hotel's own API (hotel key) or the broker (bench guest key)")
+    p.add_argument("--broker-url", default="http://127.0.0.1:18100", help="the broker on this host (http, loopback)")
+    p.add_argument("--guest-key-file", help="--via broker: the bench guest's key file (read, never printed)")
+    p.add_argument("--bench-guest", default="bench-ms", help="--via broker: the bench guest's id")
+    p.add_argument("--ws-port", type=int, default=6080, help="the room's WebSocket port (websockify)")
+    p.add_argument("--upgrade-rooms", type=int, default=5, help="fresh rooms per size for the upgrade leg")
+    p.add_argument("--upgrade-dials", type=int, default=5, help="port socket dials per room")
+    p.add_argument("--upgrade-gap", type=float, default=0.3, help="seconds between dials")
+    p.add_argument("--kill-p50-ms", type=float, default=KILL_P50_MS)
+    p.add_argument("--kill-max-ms", type=float, default=KILL_MAX_MS)
+    p.add_argument("--allow-small-n", action="store_true", help=f"allow fewer than {KILL_MIN_N} upgrade samples")
     p.add_argument("--cold", type=int, default=5, help="cold samples per size")
     p.add_argument("--idle", type=int, default=5, help="idle rooms per size")
     p.add_argument("--idle-hours", type=float, default=0.0, help="hold the idle rooms this long, then measure again")
@@ -658,6 +826,14 @@ def main():
     for s in sizes:
         if s not in SIZES:
             p.error(f"unknown size {s}")
+    if "upgrade" in legs and a.upgrade_rooms * a.upgrade_dials < KILL_MIN_N and not a.allow_small_n:
+        p.error(f"the upgrade leg needs at least {KILL_MIN_N} samples per size (rooms x dials)")
+    if a.via == "broker" and not (a.guest_key_file and os.path.isfile(a.guest_key_file)):
+        p.error("--via broker needs --guest-key-file (the bench guest's key file)")
+    if a.via == "broker":
+        u = urlsplit(a.broker_url)
+        if u.scheme != "http" or u.hostname not in ("127.0.0.1", "localhost", "::1"):
+            p.error("--broker-url must be http on loopback (the broker on this host)")
     env = parse_env(a.sealed_env)
     name = env.get("SEALED_NAME", "")
     guest_ip = env.get("SEALED_GUEST_IP") or "10.215.0.2"
@@ -669,9 +845,18 @@ def main():
     with open(key_file) as f:
         key = f.read().strip()
     hotel = Hotel(guest_ip, 18090, key)
+    api = hotel
+    if a.via == "broker":
+        with open(a.guest_key_file) as f:
+            u = urlsplit(a.broker_url)
+            api = Hotel(u.hostname, u.port or 80, f.read().strip())
     info = preflight(a, hotel)
+    if a.via == "broker":
+        info["broker_view"] = broker_reach(a, api)
+        if "upgrade" in legs and int(info["broker_view"].get("guest_port_ws") or 0) < 1:
+            raise SystemExit("the broker has not seen guest_port_ws from the hotel's /room/health yet")
     run_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex[:6]
-    run = {"run_id": run_id, "hotel": name, "api": f"http://{guest_ip}:18090", "image": a.image,
+    run = {"run_id": run_id, "hotel": name, "api": f"http://{guest_ip}:18090", "via": a.via, "image": a.image,
            "sizes": sizes, "legs": legs, "args": {k: v for k, v in vars(a).items() if k != "guest_ssh"},
            "guest_shell": bool(a.guest_ssh), "preflight": info, "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ")}
     log(f"hotel {info['hotel']} ({run['api']}), measurement {str(info['measurement'])[:16]}, "
@@ -682,14 +867,27 @@ def main():
         print(json.dumps(run, indent=2, sort_keys=True))
         return 0
     rows = Rows(a.out, run_id, name, a.image)
-    bench = Bench(a, hotel, rows, run)
-    for sid in info["leftover_bench_rooms"]:
-        log(f"deleting a bench room left by an earlier run: {sid}")
-        bench.remove("-", sid)
+    bench = Bench(a, hotel, rows, run, api)
+    if a.via == "hotel":
+        for sid in info["leftover_bench_rooms"]:
+            log(f"deleting a bench room left by an earlier run: {sid}")
+            bench.remove("-", sid)
+    else:
+        for r in api.rooms():
+            log(f"deleting a bench room left by an earlier run: {r.get('id')}")
+            bench.remove("-", r.get("id"))
+    code = 0
     try:
         if "pull" in legs and not bench.pull():
             log("the hotel could not pull the image: no room is started")
             sizes = []
+        if "upgrade" in legs:
+            for size in sizes:
+                bench.upgrade(size)
+            if bench.killed:
+                log(f"STOP (spec 2b 5.2 kill line): {bench.killed}. No other leg runs.")
+                run["killed"] = bench.killed
+                sizes, code = [], 3
         for size in sizes:
             if "cold" in legs:
                 for i in range(1, a.cold + 1):
@@ -712,7 +910,7 @@ def main():
         rows.f.close()
     log(f"rooms left on the hotel: {len(run['rooms_left'])}")
     summary(a.out)
-    return 0
+    return code
 
 
 if __name__ == "__main__":

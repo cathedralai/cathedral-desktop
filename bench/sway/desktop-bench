@@ -8,6 +8,7 @@ Each command prints one JSON object on stdout and exits 0 when its check passed.
   first-frame [--timeout S]       wait for the VNC port, read the first full frame (Tight, as noVNC asks), then
                                   poll raw frames until the desktop is painted (at least 3 colours)
   pixels [--timeout S]            poll raw frames until one has at least 3 colours (CI check)
+  ws-dial [--port 6080]           WebSocket upgrade to websockify: time to 101 and to the RFB greeting frame
   chromium [--timeout S]          start Chromium on workspace 2 at a local page; time to the page's load beacon
   load --mode scroll|drag         scroll Chromium or drag a window over VNC while pulling updates as a viewer
                                   does; frame times, bandwidth and CPU per process group
@@ -33,6 +34,7 @@ import threading
 import time
 
 VNC_PORT = 5900
+WS_PORT = 6080
 UID = 10001
 SWAYSOCK = f"/run/user/{UID}/sway-ipc.sock"
 STATE_DIR = "/run/desktop"
@@ -311,7 +313,7 @@ def group_of(pid, comm, me):
         return "chromium"
     if c.startswith("dbus"):
         return "dbus"
-    if c in ("sway", "wayvnc", "waybar", "foot", "swaybg"):
+    if c in ("sway", "wayvnc", "waybar", "foot", "swaybg", "websockify"):
         return c
     return "other"
 
@@ -417,8 +419,9 @@ def cmd_first_frame(a):
         doc["start_to_frame_ms"] = ms(t_frame - sup["mono_start"])
         if doc.get("painted", {}).get("ok"):
             doc["start_to_painted_ms"] = ms(doc["painted"]["t"] - sup["mono_start"])
-        if "vnc_greeting" in sup:
-            doc["start_to_ready_ms"] = ms(sup["vnc_greeting"] - sup["mono_start"])
+        ready_at = sup.get("ws_101", sup.get("vnc_greeting"))
+        if ready_at is not None:
+            doc["start_to_ready_ms"] = ms(ready_at - sup["mono_start"])
     return emit(doc)
 
 
@@ -711,6 +714,72 @@ def connect_once(target, timeout):
         return False, ms(now() - begin), str(exc)
 
 
+def ws_dial(host, port, path="/", timeout=5.0, extra_headers=()):
+    """Open an RFC 6455 client socket: time to the 101 and to the first frame (the RFB greeting).
+
+    Used in the room against websockify, and (as hotel_bench.py's twin) the shape of the hotel's port
+    socket dial. Returns a dict; the socket is closed with a masked close frame.
+    """
+    import base64
+    key = base64.b64encode(os.urandom(16)).decode()
+    begin = now()
+    s = socket.create_connection((host, port), timeout=timeout)
+    try:
+        t_conn = now()
+        lines = [f"GET {path} HTTP/1.1", f"Host: {host}:{port}", "Upgrade: websocket", "Connection: Upgrade",
+                 f"Sec-WebSocket-Key: {key}", "Sec-WebSocket-Version: 13", *extra_headers, "", ""]
+        s.sendall("\r\n".join(lines).encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk:
+                raise RFBError("the server closed before answering the upgrade")
+            buf += chunk
+            if len(buf) > 65536:
+                raise RFBError("an upgrade answer over 64 KiB")
+        t_101 = now()
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        status = head.split(b"\r\n", 1)[0].decode("latin-1")
+        doc = {"status_line": status, "connect_ms": ms(t_conn - begin), "upgrade_ms": ms(t_101 - begin)}
+        if status.split(" ")[1:2] != ["101"]:
+            doc["body"] = rest[:300].decode("latin-1")
+            return doc
+        # First server frame: FIN+opcode, length, payload (servers never mask).
+        while len(rest) < 2:
+            rest += s.recv(4096)
+        opcode, n = rest[0] & 0x0F, rest[1] & 0x7F
+        hdr = 2 + (2 if n == 126 else 8 if n == 127 else 0)
+        while len(rest) < hdr:
+            rest += s.recv(4096)
+        if n == 126:
+            n = struct.unpack(">H", rest[2:4])[0]
+        elif n == 127:
+            n = struct.unpack(">Q", rest[2:10])[0]
+        while len(rest) < hdr + n:
+            rest += s.recv(4096)
+        payload = rest[hdr:hdr + n]
+        t_frame = now()
+        doc.update({"first_frame_opcode": opcode, "first_frame_ms": ms(t_frame - begin),
+                    "greeting": payload[:11].decode("latin-1"), "rfb": payload.startswith(b"RFB 003.")})
+        try:
+            mask = os.urandom(4)
+            body = struct.pack(">H", 1000)
+            s.sendall(bytes([0x88, 0x80 | len(body)]) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(body)))
+        except OSError:
+            pass
+        return doc
+    finally:
+        s.close()
+
+
+def cmd_ws_dial(a):
+    try:
+        doc = ws_dial("127.0.0.1", a.port, timeout=a.timeout)
+    except (OSError, RFBError, struct.error) as exc:
+        return emit({"error": f"{type(exc).__name__}: {exc}"}, False)
+    return emit(doc, bool(doc.get("rfb")))
+
+
 def cmd_net(a):
     begin = now()
     attempts = 0
@@ -773,6 +842,10 @@ def main():
     s.add_argument("size")
     s.set_defaults(fn=cmd_resize)
     sub.add_parser("mem").set_defaults(fn=cmd_mem)
+    s = sub.add_parser("ws-dial")
+    s.add_argument("--port", type=int, default=WS_PORT)
+    s.add_argument("--timeout", type=float, default=5.0)
+    s.set_defaults(fn=cmd_ws_dial)
     s = sub.add_parser("net")
     s.add_argument("--target", required=True)
     s.add_argument("--timeout", type=float, default=2.0)
