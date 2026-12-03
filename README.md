@@ -118,19 +118,29 @@ digest and the gated service still need their live acceptance run.
 ### Pool variant (AB#894)
 
 Ready rooms (the pool) start with `start: "image"` and stay deny_all until a claim, and their viewer goes
-through the broker's authenticated per-guest port, not a public link. The tunnel CMD above cannot serve
-them: the quick tunnel has no egress before the claim, after it the room would publish a public link, and
-`ctcli desktop` expects no VNC password. `pool/Dockerfile` is the published image, named by digest, with only
-CMD changed to `desktop-up --foreground --vnc-auth none`: no tunnel and no VNC password, with the sealed room
-and the broker's port as the gate, VNC and the page on localhost. Foreground startup writes `ready` to
-`/run/desktop/state`, which the hotel's ready probe reads.
+through an authenticated private port path, not a public link. The tunnel CMD above cannot serve them: the
+quick tunnel has no egress before the claim, after it the room would publish a public link, and
+`ctcli desktop` expects no VNC password.
 
-The publish workflow pushes it after the image above as `ghcr.io/cathedralai/cathedral-desktop:pool-<git sha>`,
-checks in the registry that its layers and config match the base except CMD, and prints both digests. The
-image above, its CMD and its tag do not change. The pool digest still needs its own allowlist entry (with a
-ready probe) in cathedral-sandbox before any room can start it. CI builds the variant on its unpublished
-image and runs `bash pool/test-image.sh BASE POOL RUNTIME` (ready with no network, VNC security type None
-only, no tunnel or link files) under runc and gVisor; `python3 pool/test_pool_image.py` checks both CMDs.
+`pool/Dockerfile` is the live desktop (cathedral-desktop 3a7bbe71, `sha256:20f01a75...`), pinned by digest,
+plus one layer with this repository's `desktop-up`, and the CMD
+`desktop-up --foreground --vnc-auth none --web-listen 127.0.0.1`:
+
+- no tunnel and no VNC password; the gate is the sealed room and the port path, which dials 127.0.0.1
+  inside the room;
+- `--web-listen 127.0.0.1` binds the page's web server (websockify, 6080) to localhost. Without it,
+  websockify binds every address, as it always has. VNC (5901) is localhost only in every mode;
+- foreground startup writes `ready` to `/run/desktop/state`, which the hotel's ready probe reads.
+
+The live image is only read, so its layers, digest and tag stay as they are. `publish-image` with target
+`pool` (by hand, from main only) builds just this variant, pushes one tag,
+`ghcr.io/cathedralai/cathedral-desktop:pool-<git sha>`, and checks in the registry that it is the live
+image's layers plus one, with the same config but CMD. Its digest still needs an allowlist entry (with a
+ready probe) in cathedral-sandbox before any room can start it. CI pulls the live image, builds the
+variant and runs `bash pool/test-image.sh BASE POOL DEFAULT RUNTIME` under runc and gVisor with no
+network: ready, nothing listening beyond loopback, VNC security type None only, no tunnel or link files,
+and the default bind of the image just built still on every address. `python3 pool/test_pool_image.py`
+checks both CMDs.
 
 ## Rebuild and check the fingerprint
 
@@ -179,15 +189,15 @@ What this does and does not show (details in `tee/build/README.md`):
 |---|---|
 | `desktop/bootstrap` | apt install of the desktop stack inside a stock room, idempotent, about 60 s |
 | `desktop/shot`, `desktop/step` | `shot`: screenshot, PNG by default, `--jpeg [Q]`, `--scale PCT`, `--region X,Y,W,H` for smaller ones; `step ... -- <xdotool args>`: the input and the screenshot in one exec |
-| `desktop/desktop-up` | starts the display (TigerVNC by default; `--server x11vnc` or `--server kasm`), openbox, tint2 (picom only with `--compositor picom`), the branded page, optional tunnel; `--restart` reloads the look; `--wallpaper neutral` (default, plain dark), `cathedral` (branded), `'#RRGGBB'` or `/work/your.png` |
+| `desktop/desktop-up` | starts the display (TigerVNC by default; `--server x11vnc` or `--server kasm`), openbox, tint2 (picom only with `--compositor picom`), the branded page (every address; `--web-listen 127.0.0.1` for localhost only), optional tunnel; `--restart` reloads the look; `--wallpaper neutral` (default, plain dark), `cathedral` (branded), `'#RRGGBB'` or `/work/your.png` |
 | `desktop/theme/` | openbox theme, tint2 panel, picom, terminal colours, GTK dark, wallpaper renderer, launcher entries |
 | `desktop/web/index.html` | the branded noVNC page: status chip, room id, password from the URL fragment |
 | `desktop/browser` | Chromium with the flags that work as root under gVisor |
 | `ctdesk` | the CLI above, customer path only (`ctcli sandbox exec/download`) |
 | `agent/cathedral_computer_use.py` | computer-use loop; by default one receipted exec per step (the room's `step`: input and screenshot), `--no-one-call-steps` for two |
 | `Dockerfile` | the prebuilt image: runs `desktop/bootstrap` at build, base image and cloudflared pinned |
-| `pool/Dockerfile` | the pool variant: the prebuilt image by digest with only CMD changed (no tunnel, no VNC password) |
-| `.github/workflows/publish-image.yml` | builds and pushes the image and its pool variant to GHCR, by hand only |
+| `pool/Dockerfile` | the pool variant: the live image by digest, plus `desktop-up`, CMD with no tunnel, no VNC password and the page on localhost |
+| `.github/workflows/publish-image.yml` | builds and pushes the image (or, with target `pool`, only the pool variant) to GHCR, by hand only |
 | `evidence/` | screenshots from live rooms |
 | `tee/` | the SEV-SNP desktop TEE box: boxd, rootfs, clients, verifiers, fingerprint tools and rebuild recipes |
 

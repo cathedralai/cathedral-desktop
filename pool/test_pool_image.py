@@ -1,15 +1,17 @@
 """The CMD of each image this repo publishes (AB#894). Reads files only: no Docker, no network.
 
-The root Dockerfile is the desktop the API runs today, with its tunnel CMD. pool/Dockerfile is that image
-by digest with only CMD changed. The hotel matches a start's argv exactly, so a changed CMD is a changed
-allowlist entry in cathedral-sandbox."""
+The root Dockerfile is the desktop the API runs today, with its tunnel CMD. pool/Dockerfile is the live
+desktop pinned by digest, plus one layer with desktop-up, and its own CMD. The hotel matches a start's
+argv exactly, so a changed CMD is a changed allowlist entry in cathedral-sandbox."""
 import json
 from pathlib import Path
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 DESKTOP_CMD = ["desktop-up", "--tunnel", "--foreground"]
-POOL_CMD = ["desktop-up", "--foreground", "--vnc-auth", "none"]
+POOL_CMD = ["desktop-up", "--foreground", "--vnc-auth", "none", "--web-listen", "127.0.0.1"]
+# cathedral-desktop 3a7bbe71 (publish run 45485629321): the API's live desktop and its allowlist entry.
+LIVE = "ghcr.io/cathedralai/cathedral-desktop@sha256:20f01a7562ed9ec894dbb6fb8904ff92b64d9b6c810d5bd3307fa063c2e2ec72"
 
 
 def instructions(path):
@@ -28,20 +30,25 @@ class ImageCmdTest(unittest.TestCase):
         cmds = [rest for word, rest in instructions(ROOT / "Dockerfile") if word == "CMD"]
         self.assertEqual([json.loads(rest) for rest in cmds], [DESKTOP_CMD])
 
-    def test_pool_image_is_a_digest_with_only_cmd_changed(self):
-        # No RUN, COPY, ENV, ENTRYPOINT or anything else: the same layers and config as BASE.
-        self.assertEqual(instructions(ROOT / "pool" / "Dockerfile"),
-                         [("ARG", "BASE"), ("FROM", "${BASE}"), ("CMD", json.dumps(POOL_CMD))])
+    def test_pool_image_is_the_live_digest_plus_desktop_up_and_a_cmd(self):
+        # Nothing else: no RUN, ENV, ENTRYPOINT or second COPY, so the live layers and config stay as
+        # they are and the one added layer is desktop-up.
+        self.assertEqual(instructions(ROOT / "pool" / "Dockerfile"), [
+            ("FROM", LIVE),
+            ("COPY", "--chmod=755 desktop/desktop-up /usr/local/bin/desktop-up"),
+            ("CMD", json.dumps(POOL_CMD)),
+        ])
 
-    def test_publish_pushes_both_tags_and_builds_pool_from_a_digest(self):
+    def test_publish_builds_the_pool_variant_alone_from_main_only(self):
         workflow = (ROOT / ".github" / "workflows" / "publish-image.yml").read_text()
+        # The desktop image is built as before, and never in a pool run.
         self.assertIn('--tag "$IMAGE:$GITHUB_SHA" --push .', workflow)
-        self.assertIn('--file pool/Dockerfile --build-arg "BASE=$BASE" --tag "$IMAGE:$TAG" --push pool', workflow)
-        # By default the base is the digest this run pushed; pool_base names an already published one.
-        self.assertIn('echo "ref=$IMAGE@$digest" >> "$GITHUB_OUTPUT"', workflow)
-        self.assertIn("BUILT: ${{ steps.desktop.outputs.ref }}", workflow)
-        self.assertIn('BASE="$BUILT"; TAG="pool-$GITHUB_SHA"', workflow)
-        self.assertIn('BASE="$IMAGE@$POOL_BASE"; TAG="pool-${POOL_BASE:7:12}"', workflow)
+        self.assertEqual(workflow.count("if: inputs.target != 'pool'"), 2)
+        # The pool run: main only, one tag, the base read from pool/Dockerfile.
+        self.assertIn("if: inputs.target == 'pool' && github.ref != 'refs/heads/main'", workflow)
+        self.assertIn("if: inputs.target == 'pool' && github.ref == 'refs/heads/main'", workflow)
+        self.assertIn('--file pool/Dockerfile --tag "$IMAGE:pool-$GITHUB_SHA" --push .', workflow)
+        self.assertIn("sed -n 's/^FROM //p' pool/Dockerfile", workflow)
         # The registry check names both CMDs.
         self.assertIn(json.dumps(DESKTOP_CMD), workflow)
         self.assertIn(json.dumps(POOL_CMD), workflow)

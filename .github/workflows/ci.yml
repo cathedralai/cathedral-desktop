@@ -214,15 +214,19 @@ jobs:
           SERVER: ${{ matrix.server }}
           RUNTIME: ${{ matrix.runtime }}
         run: bash desktop/test-image.sh cathedral-desktop:ci "$SERVER" "$RUNTIME"
-      # The pool variant (AB#894) on the image just built: only CMD changed, started by its own CMD with no
-      # network, ready with no tunnel and no VNC password. Its CMD names no --server, so tigervnc only.
+      # The pool variant (AB#894) exactly as it publishes: the live desktop by digest (public, pulled here)
+      # plus this desktop-up, started by its own CMD with no network. Ready with no tunnel and no VNC
+      # password, and nothing listening beyond loopback. The image just built shows the default bind is
+      # unchanged. The pool CMD names no --server, so tigervnc rows only.
       - name: Pool variant start with no network
         if: matrix.server == 'tigervnc'
         env:
           RUNTIME: ${{ matrix.runtime }}
         run: |
-          docker build -f pool/Dockerfile --build-arg BASE=cathedral-desktop:ci -t cathedral-desktop:ci-pool pool
-          bash pool/test-image.sh cathedral-desktop:ci cathedral-desktop:ci-pool "$RUNTIME"
+          base="$(sed -n 's/^FROM //p' pool/Dockerfile)"
+          docker pull -q "$base"
+          docker build -f pool/Dockerfile -t cathedral-desktop:ci-pool .
+          bash pool/test-image.sh "$base" cathedral-desktop:ci-pool cathedral-desktop:ci "$RUNTIME"
       - name: Smoke test
         env:
           SERVER: ${{ matrix.server }}

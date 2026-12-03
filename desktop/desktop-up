@@ -25,11 +25,16 @@
 #                      the whole screen on every change: on the plan's test box it added 5 to 8 ms from
 #                      draw to pixel and doubled the X side's CPU. The choice is kept in
 #                      /work/desktop-compositor like the wallpaper; --compositor none stops a running picom.
+#        --web-listen A  the address the page's web server (websockify, port 6080) binds. Unset (default): every
+#                      address, as before. 127.0.0.1 keeps it on localhost, which the readiness check
+#                      dials; the pool variant (pool/Dockerfile) sets that. KasmVNC binds localhost
+#                      itself and ignores this.
 #        --foreground  exclusive image startup: check readiness and supervise the desktop
 # VNC password: $VNC_PASSWORD, else generated once into /work/vnc-password (0600).
 set -u
 TUNNEL=0; FG=0; RESTART=0; ROOM="${DESKTOP_ROOM:-}"; RES="${DESKTOP_RES:-1280x800}"; VNC_AUTH="${DESKTOP_VNC_AUTH:-password}"
 WALL="${DESKTOP_WALLPAPER:-}"; SERVER="${DESKTOP_SERVER:-tigervnc}"; COMP="${DESKTOP_COMPOSITOR:-}"
+WEB_LISTEN="${DESKTOP_WEB_LISTEN:-}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --tunnel) TUNNEL=1 ;;
@@ -41,11 +46,17 @@ while [ $# -gt 0 ]; do
     --res) RES="$2"; shift ;;
     --wallpaper) WALL="$2"; shift ;;
     --compositor) COMP="$2"; shift ;;
+    --web-listen) WEB_LISTEN="$2"; shift ;;
   esac
   shift
 done
 case "$SERVER" in tigervnc|x11vnc|kasm) ;; *) echo "desktop-up: --server must be tigervnc, x11vnc or kasm" >&2; exit 2 ;; esac
 case "$COMP" in ''|none|picom) ;; *) echo "desktop-up: --compositor must be none or picom" >&2; exit 2 ;; esac
+# websockify takes its source as [ADDR:]PORT: a bare port is every address (the default, unchanged).
+if [[ -n "$WEB_LISTEN" && ! "$WEB_LISTEN" =~ ^([0-9A-Za-z.-]+|\[[0-9A-Fa-f:.]+\])$ ]]; then
+  echo "desktop-up: --web-listen must be an address, such as 127.0.0.1" >&2; exit 2
+fi
+WEB_SRC=6080; [ -n "$WEB_LISTEN" ] && WEB_SRC="$WEB_LISTEN:6080"
 if [ "$SERVER" = tigervnc ] && ! command -v Xtigervnc >/dev/null; then
   echo "desktop-up: --server tigervnc needs TigerVNC in the image (tigervnc-standalone-server); --server x11vnc is the fallback" >&2; exit 2
 fi
@@ -242,7 +253,7 @@ else
   fi
   # x11vnc and TigerVNC both speak RFB on 5901, so the same page and the same websockify serve either.
   WEB=/usr/share/novnc; [ -f /opt/desktop/web/index.html ] && WEB=/opt/desktop/web
-  running -f websockify || launch websockify --web "$WEB" 6080 localhost:5901 >/run/desktop/websockify.log 2>&1
+  running -f websockify || launch websockify --web "$WEB" "$WEB_SRC" localhost:5901 >/run/desktop/websockify.log 2>&1
 fi
 BASE=""
 # The quick-tunnel link from cloudflared's log. Its error line names the API host
