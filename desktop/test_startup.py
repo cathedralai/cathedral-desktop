@@ -190,6 +190,41 @@ os.waitpid(p, 0)
 '''
         subprocess.run(["bash", "-c", script, "test", sys.executable], check=True, timeout=5)
 
+    def websockify_argv(self, *args, env=None):
+        """The websockify argv desktop-up launches, from its own argument parsing and launch line.
+
+        Runs only the parsing at the top of desktop-up and the one launch line, with launch() printing
+        its argv into the log the line names (moved to a temporary file). Nothing is started."""
+        source = (HERE / "desktop-up").read_text()
+        head = source[:source.index('if [ "$SERVER" = tigervnc ] && ! command -v Xtigervnc')]
+        lines = [line for line in source.splitlines() if "launch websockify" in line]
+        self.assertEqual(len(lines), 1)
+        log = self.work / "websockify.log"
+        line = lines[0].replace("/run/desktop/websockify.log", str(log))
+        script = head + "\nrunning() { return 1; }\nlaunch() { printf '%s\\n' \"$@\"; }\nWEB=/opt/desktop/web\n" + line + "\n"
+        done = subprocess.run(["bash", "-c", script, "desktop-up", *args], env={**os.environ, **(env or {})},
+                              capture_output=True, text=True, timeout=5)
+        if done.returncode != 0:
+            return done.returncode, done.stderr
+        return 0, log.read_text().splitlines()
+
+    def test_websockify_listens_on_every_address_by_default_as_before(self):
+        self.assertEqual(self.websockify_argv(),
+                         (0, ["websockify", "--web", "/opt/desktop/web", "6080", "localhost:5901"]))
+        self.assertEqual(self.websockify_argv("--foreground", "--vnc-auth", "none"),
+                         (0, ["websockify", "--web", "/opt/desktop/web", "6080", "localhost:5901"]))
+
+    def test_web_listen_binds_websockify_to_that_address(self):
+        pool = ["websockify", "--web", "/opt/desktop/web", "127.0.0.1:6080", "localhost:5901"]
+        self.assertEqual(self.websockify_argv("--foreground", "--vnc-auth", "none", "--web-listen", "127.0.0.1"),
+                         (0, pool))
+        self.assertEqual(self.websockify_argv(env={"DESKTOP_WEB_LISTEN": "127.0.0.1"}), (0, pool))
+        self.assertEqual(self.websockify_argv("--web-listen", "[::1]")[1][3], "[::1]:6080")
+        for bad in ("127.0.0.1:80", "1.2.3.4;id", "a b", "$(id)"):
+            code, err = self.websockify_argv("--web-listen", bad)
+            self.assertEqual(code, 2, bad)
+            self.assertIn("--web-listen must be an address", err)
+
     def test_sigterm_after_ready_stops_children_and_removes_link(self):
         self.link()
         harness = '''

@@ -2,10 +2,18 @@
 # (a tag run uses this file at the tagged commit, so it works before the workflow is on main).
 # The package stays as GHCR creates it (private for this repo). Making it public, which the sealed pool
 # needs to pull it, is a separate human decision in the package settings, not part of this workflow.
+# target pool (by hand, from main only) builds and pushes only the pool variant (pool/Dockerfile) as
+# :pool-<git sha>. It reads the live desktop by digest and pushes no other tag.
 name: publish-image
 
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: 'desktop: the image from the root Dockerfile, as before. pool: only the pool variant (pool/Dockerfile), from main only.'
+        type: choice
+        options: [desktop, pool]
+        default: desktop
   push:
     tags: ['image-v*']
 
@@ -33,12 +41,14 @@ jobs:
 
       # One plain linux/amd64 manifest (no provenance or SBOM index), so the digest is the image itself.
       - name: Build and push linux/amd64
+        if: inputs.target != 'pool'
         run: |
           docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
             --tag "$IMAGE:$GITHUB_SHA" --push .
 
       # Read the digest back from the registry: it is what the sealed pool will pull.
       - name: Digest to job summary
+        if: inputs.target != 'pool'
         run: |
           set -euo pipefail
           digest="$(docker buildx imagetools inspect "$IMAGE:$GITHUB_SHA" --format '{{json .Manifest}}' | jq -r .digest)"
@@ -50,5 +60,49 @@ jobs:
             echo "- digest: \`$digest\`"
             echo "- use: \`./ctdesk new --image $IMAGE@$digest --tunnel\`"
             echo "- the sealed pool pulls only public images; visibility is set by hand in the package settings"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$IMAGE@$digest"
+
+      # The pool variant (AB#894) publishes from main only, so a branch cannot put a pool image out.
+      - name: Refuse a pool run off main
+        if: inputs.target == 'pool' && github.ref != 'refs/heads/main'
+        run: |
+          echo "the pool variant publishes from main only (this run: $GITHUB_REF)" >&2
+          exit 1
+
+      # pool/Dockerfile: the live desktop, read by its digest, plus one layer with desktop-up and its own CMD.
+      # One new tag, :pool-<git sha>. The live image and every other tag are only read.
+      - name: Build and push the pool variant
+        if: inputs.target == 'pool' && github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          base="$(sed -n 's/^FROM //p' pool/Dockerfile)"
+          [[ "$base" =~ ^ghcr\.io/cathedralai/cathedral-desktop@sha256:[0-9a-f]{64}$ ]] \
+            || { echo "pool/Dockerfile must start FROM the desktop by digest, not $base" >&2; exit 1; }
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+            --file pool/Dockerfile --tag "$IMAGE:pool-$GITHUB_SHA" --push .
+          digest="$(docker buildx imagetools inspect "$IMAGE:pool-$GITHUB_SHA" --format '{{json .Manifest}}' | jq -r .digest)"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no digest for $IMAGE:pool-$GITHUB_SHA" >&2; exit 1; }
+          # Read back from the registry: the base's layers plus exactly one, the same config except CMD, and
+          # no ENTRYPOINT (the hotel's argv is ENTRYPOINT plus CMD). The added layer holds this desktop-up.
+          image() { docker buildx imagetools inspect "$1" --format '{{json .Image}}'; }
+          jq -en --argjson b "$(image "$base")" --argjson p "$(image "$IMAGE@$digest")" '
+            ($p.rootfs.diff_ids | length) == ($b.rootfs.diff_ids | length) + 1
+            and $p.rootfs.diff_ids[:-1] == $b.rootfs.diff_ids
+            and ($b.config | del(.Cmd)) == ($p.config | del(.Cmd))
+            and $b.config.Cmd == ["desktop-up", "--tunnel", "--foreground"]
+            and $p.config.Cmd == ["desktop-up", "--foreground", "--vnc-auth", "none", "--web-listen", "127.0.0.1"]
+            and ($p.config.Entrypoint // []) == []' >/dev/null \
+            || { echo "$IMAGE@$digest is not $base plus one layer and a CMD" >&2; exit 1; }
+          want="$(sha256sum desktop/desktop-up | cut -d' ' -f1)"
+          got="$(docker run --rm --network none --entrypoint sha256sum "$IMAGE@$digest" /usr/local/bin/desktop-up | cut -d' ' -f1)"
+          [ "$got" = "$want" ] || { echo "desktop-up in $IMAGE@$digest is $got, not $want" >&2; exit 1; }
+          {
+            echo "### cathedral-desktop pool variant"
+            echo
+            echo "- tag: \`$IMAGE:pool-$GITHUB_SHA\`"
+            echo "- digest: \`$digest\`"
+            echo "- base: \`$base\` (its layers plus one: desktop-up)"
+            echo "- allowlist argv: \`[\"desktop-up\", \"--foreground\", \"--vnc-auth\", \"none\", \"--web-listen\", \"127.0.0.1\"]\`"
           } >> "$GITHUB_STEP_SUMMARY"
           echo "$IMAGE@$digest"
