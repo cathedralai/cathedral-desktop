@@ -1,0 +1,764 @@
+#!/usr/bin/env python3
+"""In-room probe for the M-S bench (AB#894). Stdlib only.
+
+Runs inside a bench desktop room as root, through the hotel exec API or `docker exec`.
+Each command prints one JSON object on stdout and exits 0 when its check passed.
+
+  state                           the supervisor's state and step times
+  first-frame [--timeout S]       wait for the VNC port, then read the first full frame (Tight, as noVNC asks)
+  pixels                          one raw frame: distinct colours and non-background pixels (CI check)
+  chromium [--timeout S]          start Chromium on workspace 2 at a local page; time to the page's load beacon
+  load --mode scroll|drag         scroll Chromium or drag a window over VNC while pulling updates as a viewer
+                                  does; frame times, bandwidth and CPU per process group
+  resize WxH                      set the output size, as a viewer's resize at connect would
+  mem                             memory as the room (gVisor) reports it, and RSS per process group
+  net --target HOST:PORT          one TCP connect; --wait S retries until it connects
+  net-watch --target HOST:PORT    connect every --interval for --seconds; JSON to --out
+
+Times are CLOCK_MONOTONIC, which every process in a gVisor sandbox shares, so they compare with
+the supervisor's /run/desktop/timing.json.
+"""
+
+import argparse
+import http.server
+import json
+import math
+import os
+import select
+import socket
+import struct
+import sys
+import threading
+import time
+
+VNC_PORT = 5900
+UID = 10001
+SWAYSOCK = f"/run/user/{UID}/sway-ipc.sock"
+STATE_DIR = "/run/desktop"
+PAGE = "/usr/share/desktop-bench/scroll.html"
+# Tight with JPEG quality 6 and compression 2: what the cathedral-desktop noVNC page asks for.
+TIGHT_ENCODINGS = [7, 1, -32 + 6, -256 + 2]
+BACKGROUND = bytes((0x26, 0x1B, 0x1A))  # #1a1b26 as B, G, R in the pixel format set below
+ALT_L = 0xFFE9
+CHROMIUM = os.environ.get(
+    "BENCH_CHROMIUM",
+    "chromium --no-sandbox --ozone-platform=wayland --disable-dev-shm-usage --no-first-run "
+    "--password-store=basic --no-default-browser-check",
+)
+
+
+def now():
+    return time.monotonic()
+
+
+def ms(seconds):
+    return round(seconds * 1000.0, 1)
+
+
+def emit(doc, ok=True):
+    doc.setdefault("ok", ok)
+    print(json.dumps(doc, sort_keys=True), flush=True)
+    return 0 if doc["ok"] else 1
+
+
+def recvn(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(min(n - len(buf), 1 << 20))
+        if not chunk:
+            raise EOFError("connection closed")
+        buf += chunk
+    return bytes(buf)
+
+
+def read_timing():
+    try:
+        with open(os.path.join(STATE_DIR, "timing.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+# ---------------------------------------------------------------- Sway IPC (i3 protocol)
+
+def ipc(msg_type, payload=""):
+    data = payload.encode()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(5.0)
+        s.connect(SWAYSOCK)
+        s.sendall(b"i3-ipc" + struct.pack("<II", len(data), msg_type) + data)
+        head = recvn(s, 14)
+        length, _ = struct.unpack("<II", head[6:])
+        return json.loads(recvn(s, length))
+
+
+def sway(command):
+    result = ipc(0, command)
+    failed = [r for r in result if not r.get("success")]
+    if failed:
+        raise RuntimeError(f"sway refused {command!r}: {failed}")
+    return result
+
+
+def views():
+    found = []
+
+    def walk(node, workspace):
+        if node.get("type") == "workspace":
+            workspace = node.get("name")
+        if node.get("shell"):
+            found.append({"app_id": node.get("app_id") or "", "name": node.get("name") or "",
+                          "rect": node.get("rect") or {}, "workspace": workspace, "pid": node.get("pid")})
+        for child in node.get("nodes", []) + node.get("floating_nodes", []):
+            walk(child, workspace)
+
+    walk(ipc(4), None)
+    return found
+
+
+def find_view(match):
+    for v in views():
+        if match(v):
+            return v
+    return None
+
+
+def is_chromium(v):
+    return "chrom" in v["app_id"].lower() or "chromium" in v["name"].lower()
+
+
+def center(rect):
+    return rect["x"] + rect["width"] // 2, rect["y"] + rect["height"] // 2
+
+
+# ---------------------------------------------------------------- RFB client
+
+class RFBError(Exception):
+    pass
+
+
+class RFB:
+    def __init__(self, port=VNC_PORT, timeout=10.0):
+        self.s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        self.s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.lock = threading.Lock()
+        version = self.recvn(12)
+        self.t_greeting = now()
+        if not version.startswith(b"RFB 003."):
+            raise RFBError(f"not an RFB server: {version!r}")
+        self.send(b"RFB 003.008\n")
+        count = self.recvn(1)[0]
+        if count == 0:
+            length = struct.unpack(">I", self.recvn(4))[0]
+            raise RFBError(f"server refused: {self.recvn(length)!r}")
+        types = self.recvn(count)
+        if 1 not in types:
+            raise RFBError(f"no None security type offered: {list(types)}")
+        self.send(b"\x01")
+        if struct.unpack(">I", self.recvn(4))[0] != 0:
+            raise RFBError("security handshake failed")
+        self.send(b"\x01")  # shared session: other viewers stay connected
+        self.w, self.h = struct.unpack(">HH", self.recvn(4))
+        self.recvn(16)
+        name_len = struct.unpack(">I", self.recvn(4))[0]
+        self.name = self.recvn(name_len).decode(errors="replace")
+        # 32 bpp, depth 24, little endian, true colour, R<<16 G<<8 B: Tight then sends 3-byte pixels.
+        self.send(struct.pack(">BxxxBBBBHHHBBBxxx", 0, 32, 24, 0, 1, 255, 255, 255, 16, 8, 0))
+
+    def close(self):
+        try:
+            self.s.close()
+        except OSError:
+            pass
+
+    def recvn(self, n):
+        return recvn(self.s, n)
+
+    def send(self, data):
+        with self.lock:
+            self.s.sendall(data)
+
+    def set_encodings(self, encodings):
+        self.send(struct.pack(">BxH", 2, len(encodings)) + b"".join(struct.pack(">i", e) for e in encodings))
+
+    def request(self, incremental):
+        self.send(struct.pack(">BBHHHH", 3, 1 if incremental else 0, 0, 0, self.w, self.h))
+
+    def pointer(self, x, y, mask):
+        x = max(0, min(int(x), self.w - 1))
+        y = max(0, min(int(y), self.h - 1))
+        self.send(struct.pack(">BBHH", 5, mask, x, y))
+
+    def key(self, keysym, down):
+        self.send(struct.pack(">BBxxI", 4, 1 if down else 0, keysym))
+
+    def compact_length(self):
+        b = self.recvn(1)[0]
+        length, used = b & 0x7F, 1
+        if b & 0x80:
+            b = self.recvn(1)[0]
+            length, used = length | (b & 0x7F) << 7, 2
+            if b & 0x80:
+                b = self.recvn(1)[0]
+                length, used = length | b << 14, 3
+        return length, used
+
+    def skip_tight(self, w, h):
+        """Read one Tight rectangle without decoding it. Return the bytes read."""
+        control = self.recvn(1)[0]
+        kind = control >> 4
+        if kind == 0x8:  # fill: one 3-byte pixel
+            self.recvn(3)
+            return 4
+        if kind == 0x9:  # JPEG
+            length, used = self.compact_length()
+            self.recvn(length)
+            return 1 + used + length
+        if kind > 0x9:
+            raise RFBError(f"tight: compression type {kind:#x} is not supported")
+        used = 1
+        flt = 0
+        if control & 0x40:
+            flt = self.recvn(1)[0]
+            used += 1
+        if flt == 1:  # palette
+            colours = self.recvn(1)[0] + 1
+            self.recvn(colours * 3)
+            used += 1 + colours * 3
+            size = ((w + 7) // 8) * h if colours == 2 else w * h
+        elif flt in (0, 2):  # copy or gradient: 3 bytes a pixel
+            size = w * h * 3
+        else:
+            raise RFBError(f"tight: unknown filter {flt}")
+        if size < 12:  # too small to compress: sent as is
+            self.recvn(size)
+            return used + size
+        length, n = self.compact_length()
+        self.recvn(length)
+        return used + n + length
+
+    def skip_rect(self, enc, w, h):
+        if enc == 0:
+            self.recvn(w * h * 4)
+            return w * h * 4
+        if enc == 1:
+            self.recvn(4)
+            return 4
+        if enc == 7:
+            return self.skip_tight(w, h)
+        if enc == 16:
+            length = struct.unpack(">I", self.recvn(4))[0]
+            self.recvn(length)
+            return 4 + length
+        if enc == -223:  # DesktopSize
+            self.w, self.h = w, h
+            return 0
+        if enc == -308:  # ExtendedDesktopSize
+            screens = self.recvn(4)[0]
+            self.recvn(16 * screens)
+            self.w, self.h = w, h
+            return 4 + 16 * screens
+        raise RFBError(f"unexpected encoding {enc}")
+
+    def read_update(self, raw_into=None):
+        """Read server messages until one FramebufferUpdate is complete. Return (rects, bytes, encodings)."""
+        while True:
+            kind = self.recvn(1)[0]
+            if kind == 0:
+                self.recvn(1)
+                rects = struct.unpack(">H", self.recvn(2))[0]
+                total, encodings = 4, set()
+                for _ in range(rects):
+                    x, y, w, h, enc = struct.unpack(">HHHHi", self.recvn(12))
+                    encodings.add(enc)
+                    if enc == 0 and raw_into is not None:
+                        data = self.recvn(w * h * 4)
+                        for row in range(h):
+                            o = ((y + row) * self.w + x) * 4
+                            raw_into[o:o + w * 4] = data[row * w * 4:(row + 1) * w * 4]
+                        total += 12 + w * h * 4
+                    else:
+                        total += 12 + self.skip_rect(enc, w, h)
+                return rects, total, sorted(encodings)
+            if kind == 1:  # colour map entries (unused with true colour)
+                self.recvn(1)
+                _, count = struct.unpack(">HH", self.recvn(4))
+                self.recvn(6 * count)
+            elif kind == 2:  # bell
+                pass
+            elif kind == 3:  # server cut text
+                self.recvn(3)
+                self.recvn(struct.unpack(">I", self.recvn(4))[0])
+            elif kind == 150:  # end of continuous updates
+                pass
+            else:
+                raise RFBError(f"unexpected server message {kind}")
+
+    def readable(self, timeout):
+        return bool(select.select([self.s], [], [], max(timeout, 0))[0])
+
+
+# ---------------------------------------------------------------- CPU and memory per process group
+
+def group_of(pid, comm, me):
+    if pid == 1:
+        return "supervisor"
+    if pid == me:
+        return "probe"
+    c = comm.lower()
+    if c.startswith("chrom"):
+        return "chromium"
+    if c.startswith("dbus"):
+        return "dbus"
+    if c in ("sway", "wayvnc", "waybar", "foot", "swaybg"):
+        return c
+    return "other"
+
+
+def processes():
+    for name in os.listdir("/proc"):
+        if name.isdigit():
+            yield int(name)
+
+
+def cpu_ticks():
+    out = {}
+    for pid in processes():
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                stat = f.read()
+        except OSError:
+            continue
+        comm = stat[stat.index("(") + 1:stat.rindex(")")]
+        fields = stat[stat.rindex(")") + 2:].split()
+        out[pid] = (comm, int(fields[11]) + int(fields[12]))  # utime + stime
+    return out
+
+
+def cpu_percent(before, after, seconds):
+    hz = os.sysconf("SC_CLK_TCK")
+    me = os.getpid()
+    groups = {}
+    for pid, (comm, ticks) in after.items():
+        start = before.get(pid, (comm, 0))[1]
+        g = group_of(pid, comm, me)
+        groups[g] = groups.get(g, 0.0) + max(ticks - start, 0) / hz / seconds * 100.0
+    total = sum(v for k, v in groups.items() if k != "probe")
+    return {k: round(v, 1) for k, v in sorted(groups.items())}, round(total, 1)
+
+
+def rss_groups():
+    me = os.getpid()
+    groups, total = {}, 0
+    for pid in processes():
+        try:
+            with open(f"/proc/{pid}/status") as f:
+                status = dict(line.split(":", 1) for line in f if ":" in line)
+        except OSError:
+            continue
+        rss = int(status.get("VmRSS", "0 kB").split()[0])
+        g = group_of(pid, status.get("Name", "").strip(), me)
+        if g == "probe":
+            continue
+        groups[g] = groups.get(g, 0) + rss
+        total += rss
+    return groups, total
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_state(a):
+    try:
+        with open(os.path.join(STATE_DIR, "state")) as f:
+            state = f.read().strip()
+    except OSError:
+        state = "missing"
+    return emit({"state": state, "timing": read_timing()}, state == "ready")
+
+
+def cmd_first_frame(a):
+    begin = now()
+    deadline = begin + a.timeout
+    attempts, last = 0, ""
+    while True:
+        attempts += 1
+        try:
+            rfb = RFB(a.port, timeout=5.0)
+            break
+        except (OSError, EOFError, RFBError) as exc:
+            last = str(exc)
+            if now() > deadline:
+                return emit({"error": f"no VNC server after {a.timeout} s: {last}", "attempts": attempts}, False)
+            time.sleep(0.02)
+    try:
+        rfb.set_encodings(TIGHT_ENCODINGS)
+        rfb.request(incremental=False)
+        rects, size, encodings = rfb.read_update()
+        t_frame = now()
+    finally:
+        rfb.close()
+    sup = read_timing()
+    doc = {
+        "attempts": attempts,
+        "probe_wait_ms": ms(t_frame - begin),
+        "greeting_to_frame_ms": ms(t_frame - rfb.t_greeting),
+        "frame": {"w": rfb.w, "h": rfb.h, "rects": rects, "bytes": size, "encodings": encodings},
+        "t_frame": t_frame,
+        "supervisor": sup,
+    }
+    if "mono_start" in sup:
+        doc["start_to_frame_ms"] = ms(t_frame - sup["mono_start"])
+        if "vnc_greeting" in sup:
+            doc["start_to_ready_ms"] = ms(sup["vnc_greeting"] - sup["mono_start"])
+    return emit(doc)
+
+
+def cmd_pixels(a):
+    rfb = RFB(a.port)
+    try:
+        rfb.set_encodings([0])
+        rfb.request(incremental=False)
+        fb = bytearray(rfb.w * rfb.h * 4)
+        rfb.read_update(raw_into=fb)
+    finally:
+        rfb.close()
+    colours, other = set(), 0
+    for i in range(0, len(fb), 4 * 7):
+        px = bytes(fb[i:i + 3])
+        colours.add(px)
+        if px != BACKGROUND:
+            other += 1
+    doc = {"w": rfb.w, "h": rfb.h, "sampled_colours": len(colours), "sampled_non_background": other}
+    return emit(doc, len(colours) >= 3 and other > 0)
+
+
+class Beacon(http.server.BaseHTTPRequestHandler):
+    loaded = threading.Event()
+    t_loaded = None
+
+    def do_GET(self):
+        if self.path.startswith("/loaded"):
+            if not Beacon.loaded.is_set():
+                Beacon.t_loaded = now()
+                Beacon.loaded.set()
+            self.send_response(204)
+            self.end_headers()
+            return
+        if self.path.split("?")[0] != "/scroll.html":
+            self.send_response(404)
+            self.end_headers()
+            return
+        with open(PAGE, "rb") as f:
+            body = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def cmd_chromium(a):
+    if find_view(is_chromium):
+        return emit({"error": "chromium is already running in this room"}, False)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Beacon)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/scroll.html"
+    data_dir = f"/tmp/chromium-bench-{int(time.time() * 1000)}"
+    begin = now()
+    # Workspace 2 holds Chromium alone, so it fills the screen below the bar.
+    sway(f"workspace number 2; exec {CHROMIUM} --user-data-dir={data_dir} {url}")
+    t_window = None
+    deadline = begin + a.timeout
+    while not Beacon.loaded.is_set() and now() < deadline:
+        if t_window is None and find_view(is_chromium):
+            t_window = now()
+        Beacon.loaded.wait(0.05)
+    if t_window is None and find_view(is_chromium):
+        t_window = now()
+    server.shutdown()
+    doc = {"url": url, "window_ms": ms(t_window - begin) if t_window else None}
+    if not Beacon.loaded.is_set():
+        doc["error"] = f"no load beacon within {a.timeout} s"
+        return emit(doc, False)
+    doc["ready_ms"] = ms(Beacon.t_loaded - begin)
+    return emit(doc)
+
+
+def drag_window():
+    """The floating drag target (sway.conf makes bench-drag floating at 120,120, 480x320)."""
+    view = find_view(lambda v: v["app_id"] == "bench-drag")
+    if view is None:
+        sway("exec foot --app-id=bench-drag")
+        deadline = now() + 15
+        while view is None and now() < deadline:
+            time.sleep(0.05)
+            view = find_view(lambda v: v["app_id"] == "bench-drag")
+    if view is None:
+        raise RuntimeError("the drag window did not appear")
+    return view
+
+
+def drag_rect():
+    v = find_view(lambda v: v["app_id"] == "bench-drag")
+    return (v["rect"]["x"], v["rect"]["y"]) if v else None
+
+
+def vnc_drag(rfb, cx, cy, stop, hz=60.0, radius=150.0, period=3.0, positions=None):
+    """Alt + left button drag along a circle, at hz pointer events a second, until stop is set."""
+    rfb.key(ALT_L, True)
+    rfb.pointer(cx, cy, 0)
+    time.sleep(0.05)
+    rfb.pointer(cx, cy, 1)
+    begin, x, y = now(), cx, cy
+    next_look = begin + 0.25
+    while not stop.is_set():
+        angle = (now() - begin) * 2 * math.pi / period
+        x, y = cx + radius * (math.cos(angle) - 1), cy + radius * math.sin(angle)
+        rfb.pointer(x, y, 1)
+        if positions is not None and now() >= next_look:
+            positions.add(drag_rect())
+            next_look += 0.25
+        stop.wait(1.0 / hz)
+    rfb.pointer(x, y, 0)
+    rfb.key(ALT_L, False)
+
+
+def ipc_drag(cx, cy, stop, hz=60.0, radius=150.0, period=3.0):
+    begin = now()
+    x0, y0 = cx - 240, cy - 160
+    while not stop.is_set():
+        angle = (now() - begin) * 2 * math.pi / period
+        x, y = x0 + radius * (math.cos(angle) - 1), y0 + radius * math.sin(angle)
+        sway(f'[app_id="bench-drag"] move position {max(int(x), 0)} {max(int(y), 30)}')
+        stop.wait(1.0 / hz)
+
+
+def vnc_scroll(rfb, cx, cy, stop, hz=30.0, flip=3.0):
+    """Wheel down, then up, switching every flip seconds, so the page keeps moving."""
+    rfb.pointer(cx, cy, 0)
+    down, switched = True, now()
+    while not stop.is_set():
+        if now() - switched > flip:
+            down, switched = not down, now()
+        mask = 16 if down else 8  # button 5 scrolls down, button 4 up
+        rfb.pointer(cx, cy, mask)
+        rfb.pointer(cx, cy, 0)
+        stop.wait(1.0 / hz)
+
+
+def cmd_load(a):
+    sway("workspace number 2")
+    rfb = RFB(a.port)
+    method = "vnc"
+    try:
+        rfb.set_encodings(TIGHT_ENCODINGS)
+        rfb.request(incremental=False)
+        rfb.read_update()
+        stop = threading.Event()
+        if a.mode == "scroll":
+            view = find_view(is_chromium)
+            if view is None:
+                return emit({"error": "chromium is not running: run desktop-bench chromium first"}, False)
+            cx, cy = center(view["rect"])
+            worker = threading.Thread(target=vnc_scroll, args=(rfb, cx, cy, stop), daemon=True)
+        else:
+            cx, cy = center(drag_window()["rect"])
+            # One untimed second first: does an Alt drag over VNC move the window? If not, move it by IPC.
+            positions = {drag_rect()}
+            check_stop = threading.Event()
+            check = threading.Thread(target=vnc_drag, args=(rfb, cx, cy, check_stop),
+                                     kwargs={"positions": positions}, daemon=True)
+            check.start()
+            pull_until(rfb, now() + 1.0)
+            check_stop.set()
+            check.join()
+            positions.discard(None)
+            if len(positions) < 2:
+                method = "ipc"
+            sway(f'[app_id="bench-drag"] move position {cx - 240} {cy - 160}')
+            time.sleep(0.2)
+            cx, cy = center(drag_window()["rect"])
+            if method == "vnc":
+                worker = threading.Thread(target=vnc_drag, args=(rfb, cx, cy, stop), daemon=True)
+            else:
+                worker = threading.Thread(target=ipc_drag, args=(cx, cy, stop), daemon=True)
+        cpu0 = cpu_ticks()
+        begin = now()
+        worker.start()
+        arrivals, total = pull_until(rfb, begin + a.seconds)
+        end = now()
+        cpu1 = cpu_ticks()
+        stop.set()
+        worker.join(timeout=5)
+    finally:
+        rfb.close()
+    seconds = end - begin
+    gaps = sorted(b - c for b, c in zip(arrivals[1:], arrivals[:-1]))
+
+    def pct(p):
+        return ms(gaps[min(len(gaps) - 1, int(math.ceil(p / 100.0 * len(gaps))) - 1)]) if gaps else None
+
+    groups, cpu_total = cpu_percent(cpu0, cpu1, seconds)
+    doc = {
+        "mode": a.mode,
+        "method": method,
+        "seconds": round(seconds, 2),
+        "updates": len(arrivals),
+        "fps": round(len(arrivals) / seconds, 1),
+        "frame_ms_p50": pct(50),
+        "frame_ms_p95": pct(95),
+        "frame_ms_max": ms(gaps[-1]) if gaps else None,
+        "mbit_s": round(total * 8 / seconds / 1e6, 2),
+        "cpu_pct": groups,
+        "cpu_room_pct": cpu_total,
+        "w": rfb.w,
+        "h": rfb.h,
+    }
+    return emit(doc, len(arrivals) > 1)
+
+
+def pull_until(rfb, end):
+    """Pull incremental updates as a viewer does (one request per update) until end. Return arrivals, bytes."""
+    arrivals, total = [], 0
+    rfb.request(incremental=True)
+    while True:
+        left = end - now()
+        if left <= 0 or not rfb.readable(left):
+            break
+        _, size, _ = rfb.read_update()
+        arrivals.append(now())
+        total += size
+        rfb.request(incremental=True)
+    # Drain the update answering the last request, so the next reader starts on a message boundary.
+    if rfb.readable(0.5):
+        rfb.read_update()
+    return arrivals, total
+
+
+def cmd_resize(a):
+    w, h = (int(v) for v in a.size.lower().split("x"))
+    sway(f"output HEADLESS-1 resolution {w}x{h} scale 1")
+    return emit({"output": f"{w}x{h}"})
+
+
+def cmd_mem(a):
+    info = {}
+    with open("/proc/meminfo") as f:
+        for line in f:
+            key, _, rest = line.partition(":")
+            parts = rest.split()
+            if parts and parts[0].isdigit():
+                info[key] = int(parts[0])
+    groups, total = rss_groups()
+    doc = {
+        "meminfo_kb": {k: info[k] for k in ("MemTotal", "MemFree", "MemAvailable", "Cached", "Shmem",
+                                             "AnonPages", "Mapped") if k in info},
+        "used_kb": info.get("MemTotal", 0) - info.get("MemFree", 0),
+        "rss_kb": groups,
+        "rss_total_kb": total,
+    }
+    for path in ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"):
+        try:
+            with open(path) as f:
+                doc["cgroup_bytes"] = int(f.read().strip())
+                doc["cgroup_file"] = path
+                break
+        except (OSError, ValueError):
+            continue
+    return emit(doc)
+
+
+def connect_once(target, timeout):
+    host, port = target.rsplit(":", 1)
+    begin = now()
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True, ms(now() - begin), ""
+    except OSError as exc:
+        return False, ms(now() - begin), str(exc)
+
+
+def cmd_net(a):
+    begin = now()
+    attempts = 0
+    while True:
+        attempts += 1
+        ok, took, err = connect_once(a.target, a.timeout)
+        if ok or now() - begin >= a.wait:
+            break
+        time.sleep(0.05)
+    doc = {"target": a.target, "connected": ok, "attempts": attempts, "last_ms": took,
+           "to_result_ms": ms(now() - begin), "error": err}
+    return emit(doc, ok == (not a.expect_fail))
+
+
+def cmd_net_watch(a):
+    begin = now()
+    samples = []
+    while now() - begin < a.seconds:
+        t = now()
+        ok, took, _ = connect_once(a.target, a.timeout)
+        samples.append((round(t - begin, 3), ok))
+        time.sleep(max(a.interval - (now() - t), 0))
+    fails = [t for t, ok in samples if not ok]
+    longest, run_start = 0.0, None
+    for t, ok in samples:
+        if not ok and run_start is None:
+            run_start = t
+        if ok and run_start is not None:
+            longest, run_start = max(longest, t - run_start), None
+    if run_start is not None:
+        longest = max(longest, samples[-1][0] - run_start)
+    doc = {"target": a.target, "attempts": len(samples), "failures": len(fails),
+           "longest_gap_ms": ms(longest), "last_ok": bool(samples and samples[-1][1]),
+           "first_fail_s": fails[0] if fails else None}
+    with open(a.out, "w") as f:
+        json.dump(doc, f, sort_keys=True)
+    return emit(doc)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--port", type=int, default=VNC_PORT)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("state").set_defaults(fn=cmd_state)
+    s = sub.add_parser("first-frame")
+    s.add_argument("--timeout", type=float, default=60.0)
+    s.set_defaults(fn=cmd_first_frame)
+    sub.add_parser("pixels").set_defaults(fn=cmd_pixels)
+    s = sub.add_parser("chromium")
+    s.add_argument("--timeout", type=float, default=90.0)
+    s.set_defaults(fn=cmd_chromium)
+    s = sub.add_parser("load")
+    s.add_argument("--mode", choices=("scroll", "drag"), required=True)
+    s.add_argument("--seconds", type=float, default=15.0)
+    s.set_defaults(fn=cmd_load)
+    s = sub.add_parser("resize")
+    s.add_argument("size")
+    s.set_defaults(fn=cmd_resize)
+    sub.add_parser("mem").set_defaults(fn=cmd_mem)
+    s = sub.add_parser("net")
+    s.add_argument("--target", required=True)
+    s.add_argument("--timeout", type=float, default=2.0)
+    s.add_argument("--wait", type=float, default=0.0)
+    s.add_argument("--expect-fail", action="store_true")
+    s.set_defaults(fn=cmd_net)
+    s = sub.add_parser("net-watch")
+    s.add_argument("--target", required=True)
+    s.add_argument("--seconds", type=float, default=25.0)
+    s.add_argument("--interval", type=float, default=0.1)
+    s.add_argument("--timeout", type=float, default=0.5)
+    s.add_argument("--out", required=True)
+    s.set_defaults(fn=cmd_net_watch)
+    a = p.parse_args()
+    try:
+        return a.fn(a)
+    except (OSError, EOFError, RFBError, RuntimeError, ValueError, KeyError) as exc:
+        return emit({"cmd": a.cmd, "error": f"{type(exc).__name__}: {exc}"}, False)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
