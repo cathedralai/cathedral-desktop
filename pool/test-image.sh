@@ -1,8 +1,9 @@
 #!/bin/bash
-# The pool variant (AB#894) in disposable containers with no network at all, which is what a pooled room
-# has before its claim (deny_all). Docker only; nothing is published, no tunnel.
+# The pool variant (AB#894) in disposable containers. First with no network at all, which is what a pooled
+# room has before its claim (deny_all). Then on Docker's default network beside the live desktop, listing
+# listeners with ss. Docker only; nothing is published, no tunnel.
 # Usage: pool/test-image.sh BASE POOL DEFAULT [RUNTIME]
-#   BASE     the live desktop pool/Dockerfile names by digest
+#   BASE     the live desktop pool/Dockerfile names by digest (the ss control)
 #   POOL     the image pool/Dockerfile built
 #   DEFAULT  an image built from the root Dockerfile, to show desktop-up's default bind is unchanged
 #   RUNTIME  runc (default) or runsc
@@ -36,16 +37,16 @@ got="$(docker run --rm --runtime "$RUNTIME" --network none --entrypoint sha256su
 echo 'Pool image is the base plus one layer (desktop-up) and its CMD'
 
 # Readiness the way cathedral-sandbox's allowlist entry reads it: one docker exec of the probe argv
-# (spec 2a's, exactly) every 100 ms.
+# (spec 2a's, exactly) every 100 ms, for at most 60 s.
 wait_ready() {
-  local name="$1"
-  for _ in $(seq 1 300); do
+  local name="$1" deadline=$(( SECONDS + 60 ))
+  while [ "$SECONDS" -lt "$deadline" ]; do
     [ "$(docker inspect "$name" --format '{{.State.Running}}')" = true ] || break
     if docker exec "$name" sh -c 'grep -qx ready /run/desktop/state'; then return 0; fi
     sleep 0.1
   done
   docker logs "$name" >&2 || true
-  echo "$name did not report ready" >&2
+  echo "$name did not report ready within 60 s" >&2
   return 1
 }
 
@@ -117,4 +118,51 @@ wait_ready "$name"
 seen="$(listeners "$name")"
 echo "default listeners: $seen"
 case " $seen " in *" 0.0.0.0:6080 "*) ;; *) echo "the default bind changed: no 0.0.0.0:6080" >&2; exit 1 ;; esac
+
+# ss -ltnp in a running room, on Docker's default network (a claimed room has a network too). The image has
+# no ss and no netstat (procps only, no iproute2 or net-tools), so after ready each test container gets
+# iproute2 from Debian. Only these throwaway containers change; the images do not.
+ss_listening() {
+  local name="$1"
+  docker exec "$name" sh -c 'command -v ss >/dev/null || { apt-get update -qq >/dev/null &&
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends iproute2 >/dev/null; }'
+  echo "--- $2: ss -ltnp"
+  docker exec "$name" ss -ltnp
+  echo "--- $2: websockify from ps"
+  docker exec "$name" sh -c 'ps -eo pid,args | grep "[w]ebsockify"'
+}
+# Every listening address that is not loopback, from ss.
+beyond_loopback() {
+  docker exec "$1" ss -Hltn | awk '{print $4}' | while read -r addr; do
+    case "${addr%:*}" in 127.0.0.1|127.0.0.1%*|'[::1]'|'[::1]%'*) ;; *) echo "$addr" ;; esac
+  done
+}
+
+# The pool image by its own CMD: every listener must be loopback, and the page and VNC must be there.
+name="pool-ss-$RANDOM"
+NAMES+=("$name")
+docker run -d --runtime "$RUNTIME" --name "$name" "$POOL" >/dev/null
+wait_ready "$name"
+ss_listening "$name" "pool ($RUNTIME, its own CMD)"
+local_addrs="$(docker exec "$name" ss -Hltn | awk '{print $4}' | tr '\n' ' ')"
+case " $local_addrs " in *" 127.0.0.1:6080 "*) ;; *) echo "ss shows no 127.0.0.1:6080 in the pool room" >&2; exit 1 ;; esac
+case " $local_addrs " in *" 127.0.0.1:5901 "*|*" [::1]:5901 "*) ;; *) echo "ss shows no loopback 5901 in the pool room" >&2; exit 1 ;; esac
+wide="$(beyond_loopback "$name")"
+if [ -n "$wide" ]; then echo "the pool room listens beyond loopback: $wide" >&2; exit 1; fi
+echo "Pool room (ss): every listener is 127.0.0.1 or ::1"
+
+# Control: the live desktop by digest, started the same way but without --tunnel (its CMD's tunnel would
+# open a public quick-tunnel link from CI; the websockify launch line does not depend on it). It binds
+# 0.0.0.0:6080, so this is what the check above catches. Printed, not failed on.
+name="live-ss-$RANDOM"
+NAMES+=("$name")
+docker run -d --runtime "$RUNTIME" --name "$name" "$BASE" desktop-up --foreground >/dev/null
+wait_ready "$name"
+ss_listening "$name" "live control ($RUNTIME, desktop-up --foreground)"
+wide="$(beyond_loopback "$name" | tr '\n' ' ')"
+if [ -n "$wide" ]; then
+  echo "Control: the pool check would fail on the live desktop, which listens beyond loopback on: $wide"
+else
+  echo "::warning::the live control showed no listener beyond loopback, so it did not show the check failing"
+fi
 echo "Pool variant checks passed ($RUNTIME)"

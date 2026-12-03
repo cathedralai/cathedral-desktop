@@ -139,8 +139,10 @@ image's layers plus one, with the same config but CMD. Its digest still needs an
 ready probe) in cathedral-sandbox before any room can start it. CI pulls the live image, builds the
 variant and runs `bash pool/test-image.sh BASE POOL DEFAULT RUNTIME` under runc and gVisor with no
 network: ready, nothing listening beyond loopback, VNC security type None only, no tunnel or link files,
-and the default bind of the image just built still on every address. `python3 pool/test_pool_image.py`
-checks both CMDs.
+and the default bind of the image just built still on every address. Then, on Docker's default network,
+it prints `ss -ltnp` and the websockify command line in the pool room (every listener must be 127.0.0.1
+or ::1) and in the live desktop as a control (0.0.0.0:6080). `python3 pool/test_pool_image.py` checks
+both CMDs.
 
 ## Rebuild and check the fingerprint
 

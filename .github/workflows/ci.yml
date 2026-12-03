@@ -218,7 +218,7 @@ jobs:
       # plus this desktop-up, started by its own CMD with no network. Ready with no tunnel and no VNC
       # password, and nothing listening beyond loopback. The image just built shows the default bind is
       # unchanged. The pool CMD names no --server, so tigervnc rows only.
-      - name: Pool variant start with no network
+      - name: Pool variant start with no network, and ss beside the live desktop
         if: matrix.server == 'tigervnc'
         env:
           RUNTIME: ${{ matrix.runtime }}
