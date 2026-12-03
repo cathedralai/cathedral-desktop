@@ -58,6 +58,9 @@ SUPERVISOR = ["/usr/local/bin/desktop-supervisor"]
 DIAL = ("import socket,time;t=time.monotonic();s=socket.create_connection(('127.0.0.1',5900),5);"
         "g=s.recv(12);print(round((time.monotonic()-t)*1000,1),g[:11].decode())")
 EGRESS_UNIT = "room-sealed-egress.service"
+# Egress restart leg: watcher length, head start before the restart, the restart's own limit, and the watch time
+# that must remain after the restart command returns (so the outage and the recovery are both seen).
+WATCH_S, LEAD_S, RESTART_TIMEOUT_S, RECOVER_S = 120, 5, 60, 20
 DOCKER_SOCK = "/run/pool-room/docker.sock"
 
 # Runs in the guest over --guest-ssh (a debug build only). One line per container, then one for the guest.
@@ -488,18 +491,24 @@ class Bench:
             ok, _ = self.net(open_sid, self.a.egress_ip, wait=10)
             if not ok.get("ok"):
                 raise RuntimeError(f"the open room has no egress before the restart: {ok.get('error')}")
-            watch = ["desktop-bench", "net-watch", "--target", self.a.egress_ip, "--seconds", "30",
+            # The watchers must outlast the restart and the recovery: they run WATCH_S, the restart may take up
+            # to RESTART_TIMEOUT_S after a LEAD_S head start, and the window must reach RECOVER_S past its end.
+            watch = ["desktop-bench", "net-watch", "--target", self.a.egress_ip, "--seconds", str(WATCH_S),
                      "--out", "/tmp/netwatch.json"]
+            t_watch = now()
             for sid in rooms:
                 self.hotel.must("POST", f"/v1/sandboxes/{sid}/processes", {"cmd": watch}, timeout=60.0)
-            time.sleep(5)
+            time.sleep(LEAD_S)
             argv = shlex.split(self.a.guest_ssh) + ["systemctl", "restart", EGRESS_UNIT]
-            r = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+            t_r0 = now()
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=RESTART_TIMEOUT_S)
+            t_r1 = now()
             restarted = r.returncode == 0
-            time.sleep(30)
+            covered_s = round(WATCH_S - (t_r1 - t_watch), 1)  # watch time left after the restart returned
+            time.sleep(max(t_watch + WATCH_S + 2 - now(), 0))
             result = {}
             for sid in rooms:
-                for _ in range(20):
+                for _ in range(30):
                     doc, _ = self.hotel.exec(sid, ["cat", "/tmp/netwatch.json"], 30)
                     if doc.get("exit_code") == 0:
                         result[sid] = json.loads(doc.get("stdout") or "{}")
@@ -508,14 +517,17 @@ class Bench:
             o, c = result.get(open_sid, {}), result.get(closed_sid, {})
             after, _ = self.net(open_sid, self.a.egress_ip, wait=5)
             closed_after, _ = self.net(closed_sid, self.a.egress_ip, expect_fail=True)
-            # Isolation is the point: the sample passes only with both watchers' results, the internet room
-            # back on line, and not one connect from the deny_all room during or after the restart.
+            # Isolation is the point: the sample passes only with both watchers' results covering the restart
+            # and RECOVER_S after it, the internet room back on line inside the window, and not one connect
+            # from the deny_all room during or after the restart.
             deny_connects = (c["attempts"] - c.get("failures", 0)) if c.get("attempts") else None
-            ok = (restarted and bool(o.get("attempts")) and bool(after.get("ok"))
-                  and deny_connects == 0 and bool(closed_after.get("ok")))
+            ok = (restarted and covered_s >= RECOVER_S and bool(o.get("attempts")) and bool(o.get("last_ok"))
+                  and bool(after.get("ok")) and deny_connects == 0 and bool(closed_after.get("ok")))
             self.rows.add(size, "egress_restart", k, ok, o.get("longest_gap_ms"), "ms", {
-                "unit": EGRESS_UNIT, "restart_rc": r.returncode, "open_failures": o.get("failures"),
-                "open_attempts": o.get("attempts"), "open_ok_after": bool(after.get("ok")),
+                "unit": EGRESS_UNIT, "restart_rc": r.returncode, "restart_cmd_ms": ms(t_r1 - t_r0),
+                "watch_s": WATCH_S, "watch_left_after_restart_s": covered_s,
+                "open_failures": o.get("failures"), "open_attempts": o.get("attempts"),
+                "open_recovered_in_window": bool(o.get("last_ok")), "open_ok_after": bool(after.get("ok")),
                 "deny_room_attempts": c.get("attempts"), "deny_room_connects": deny_connects,
                 "deny_room_denied_after": bool(closed_after.get("ok")),
                 "watchers": f"open={bool(o)},deny={bool(c)}", "error": (r.stderr or "").strip()[-200:]})
