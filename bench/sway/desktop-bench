@@ -745,18 +745,23 @@ def ws_dial(host, port, path="/", timeout=5.0, extra_headers=()):
             doc["body"] = rest[:300].decode("latin-1")
             return doc
         # First server frame: FIN+opcode, length, payload (servers never mask).
-        while len(rest) < 2:
-            rest += s.recv(4096)
+        def fill(buf, want):
+            # recv() answers b"" at once on EOF, so a bare loop would spin past --timeout.
+            while len(buf) < want:
+                chunk = s.recv(4096)
+                if not chunk:
+                    raise RFBError(f"the server closed after the 101, {len(buf)} of {want} bytes of the first frame")
+                buf += chunk
+            return buf
+        rest = fill(rest, 2)
         opcode, n = rest[0] & 0x0F, rest[1] & 0x7F
         hdr = 2 + (2 if n == 126 else 8 if n == 127 else 0)
-        while len(rest) < hdr:
-            rest += s.recv(4096)
+        rest = fill(rest, hdr)
         if n == 126:
             n = struct.unpack(">H", rest[2:4])[0]
         elif n == 127:
             n = struct.unpack(">Q", rest[2:10])[0]
-        while len(rest) < hdr + n:
-            rest += s.recv(4096)
+        rest = fill(rest, hdr + n)
         payload = rest[hdr:hdr + n]
         t_frame = now()
         doc.update({"first_frame_opcode": opcode, "first_frame_ms": ms(t_frame - begin),

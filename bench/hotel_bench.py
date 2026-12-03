@@ -223,24 +223,29 @@ class Hotel:
                 return doc
             accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
             doc["accept_ok"] = f"sec-websocket-accept: {accept}".lower().encode() in head.lower()
-            while len(rest) < 2:
-                chunk = s.recv(4096)
-                if not chunk:
-                    return doc
-                rest += chunk
-            n, hdr = rest[1] & 0x7F, 2
-            if n == 126:
-                hdr = 4
-            elif n == 127:
-                hdr = 10
-            while len(rest) < hdr:
-                rest += s.recv(4096)
-            n = struct.unpack(">H", rest[2:4])[0] if hdr == 4 else struct.unpack(">Q", rest[2:10])[0] if hdr == 10 else n
-            while len(rest) < hdr + n:
-                chunk = s.recv(4096)
-                if not chunk:
-                    break
-                rest += chunk
+            def fill(buf, want):
+                # recv() answers b"" at once on EOF: stop there instead of spinning.
+                while len(buf) < want:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        return buf, False
+                    buf += chunk
+                return buf, True
+            rest, whole = fill(rest, 2)
+            if whole:
+                n, hdr = rest[1] & 0x7F, 2
+                if n == 126:
+                    hdr = 4
+                elif n == 127:
+                    hdr = 10
+                rest, whole = fill(rest, hdr)
+            if whole:
+                n = struct.unpack(">H", rest[2:4])[0] if hdr == 4 else struct.unpack(">Q", rest[2:10])[0] if hdr == 10 else n
+                rest, whole = fill(rest, hdr + n)
+            if not whole:
+                doc["error"] = f"the hotel closed after the 101, before a whole first frame ({len(rest)} bytes)"
+                doc["rfb"] = False
+                return doc
             doc["first_frame_ms"] = ms(now() - begin)
             doc["rfb"] = rest[hdr:hdr + 8] == b"RFB 003."
             try:  # a masked close frame, code 1000, so both relays end the session at once
@@ -567,7 +572,13 @@ class Bench:
                     self.remove(size, sid)
                     continue
                 if self.a.idle_chromium:
-                    self.api.probe(sid, ["chromium", "--timeout", "90"], timeout=150)
+                    ch, _, _ = self.api.probe(sid, ["chromium", "--timeout", "90"], timeout=150)
+                    if not ch.get("ok"):
+                        # A room without Chromium would read as a low Chromium-idle number: leave it out.
+                        self.rows.add(size, "error", f"idle{i}", False, None, "",
+                                      {"error": f"chromium did not start: {ch.get('error')}", "sid": sid})
+                        self.remove(size, sid)
+                        continue
                 rooms.append(sid)
             if not rooms:
                 return
