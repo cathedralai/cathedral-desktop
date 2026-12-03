@@ -39,6 +39,7 @@ jobs:
 
       # Read the digest back from the registry: it is what the sealed pool will pull.
       - name: Digest to job summary
+        id: desktop
         run: |
           set -euo pipefail
           digest="$(docker buildx imagetools inspect "$IMAGE:$GITHUB_SHA" --format '{{json .Manifest}}' | jq -r .digest)"
@@ -50,5 +51,38 @@ jobs:
             echo "- digest: \`$digest\`"
             echo "- use: \`./ctdesk new --image $IMAGE@$digest --tunnel\`"
             echo "- the sealed pool pulls only public images; visibility is set by hand in the package settings"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$IMAGE@$digest"
+          echo "ref=$IMAGE@$digest" >> "$GITHUB_OUTPUT"
+
+      # The pool variant (AB#894, pool/Dockerfile): the image above, named by the digest just read back,
+      # with only CMD changed, under its own tag. The image above, its CMD and its tag are unchanged.
+      - name: Build and push the pool variant
+        env:
+          BASE: ${{ steps.desktop.outputs.ref }}
+        run: |
+          set -euo pipefail
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+            --file pool/Dockerfile --build-arg "BASE=$BASE" --tag "$IMAGE:pool-$GITHUB_SHA" --push pool
+          digest="$(docker buildx imagetools inspect "$IMAGE:pool-$GITHUB_SHA" --format '{{json .Manifest}}' | jq -r .digest)"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no digest for $IMAGE:pool-$GITHUB_SHA" >&2; exit 1; }
+          # The same filesystem layers and the same config except CMD, read back from the registry. The
+          # hotel's argv is ENTRYPOINT plus CMD, so there must be no ENTRYPOINT.
+          image() { docker buildx imagetools inspect "$1" --format '{{json .Image}}'; }
+          jq -en --argjson b "$(image "$BASE")" --argjson p "$(image "$IMAGE@$digest")" '
+            $b.rootfs.diff_ids == $p.rootfs.diff_ids
+            and ($b.config | del(.Cmd)) == ($p.config | del(.Cmd))
+            and $b.config.Cmd == ["desktop-up", "--tunnel", "--foreground"]
+            and $p.config.Cmd == ["desktop-up", "--foreground", "--vnc-auth", "none"]
+            and ($p.config.Entrypoint // []) == []' >/dev/null \
+            || { echo "$IMAGE@$digest is not $BASE with only CMD changed" >&2; exit 1; }
+          {
+            echo
+            echo "### cathedral-desktop pool variant"
+            echo
+            echo "- tag: \`$IMAGE:pool-$GITHUB_SHA\`"
+            echo "- digest: \`$digest\`"
+            echo "- base: \`$BASE\` (same layers, only CMD changed)"
+            echo "- allowlist argv: \`[\"desktop-up\", \"--foreground\", \"--vnc-auth\", \"none\"]\`"
           } >> "$GITHUB_STEP_SUMMARY"
           echo "$IMAGE@$digest"

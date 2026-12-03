@@ -68,6 +68,10 @@ jobs:
             tee/rootfs/box-dhcp tee/rootfs/initrd-init-desktop tee/rootfs/launch-chip-box.sh
           python desktop/test_startup.py
           python desktop/test_settle_rules.py
+      - name: Image CMDs, desktop and pool variant (AB#894)
+        run: |
+          bash -n pool/test-image.sh
+          python pool/test_pool_image.py
       - name: Chip-check launch script
         run: python tee/rootfs/test_launch_chip_box.py
       - name: Browser verifier
@@ -210,6 +214,15 @@ jobs:
           SERVER: ${{ matrix.server }}
           RUNTIME: ${{ matrix.runtime }}
         run: bash desktop/test-image.sh cathedral-desktop:ci "$SERVER" "$RUNTIME"
+      # The pool variant (AB#894) on the image just built: only CMD changed, started by its own CMD with no
+      # network, ready with no tunnel and no VNC password. Its CMD names no --server, so tigervnc only.
+      - name: Pool variant start with no network
+        if: matrix.server == 'tigervnc'
+        env:
+          RUNTIME: ${{ matrix.runtime }}
+        run: |
+          docker build -f pool/Dockerfile --build-arg BASE=cathedral-desktop:ci -t cathedral-desktop:ci-pool pool
+          bash pool/test-image.sh cathedral-desktop:ci cathedral-desktop:ci-pool "$RUNTIME"
       - name: Smoke test
         env:
           SERVER: ${{ matrix.server }}
