@@ -1,0 +1,121 @@
+# M-S bench image (bench/sway, AB#894): build it, smoke test it under Docker's runtime and under gVisor
+# (the release and flags the sealed hotels run), and on a push to a feature/bench-* branch push the image
+# the gVisor leg tested to GHCR as bench-sway-<commit>. The tag exists for the bench runbook only: no
+# catalog template names it, and nothing here builds or tags a product image. No host of ours is called.
+name: bench-image
+
+on:
+  pull_request:
+    paths:
+      - 'bench/**'
+      - '.github/workflows/bench-image.yml'
+  push:
+    branches: ['feature/bench-*']
+    paths:
+      - 'bench/**'
+      - '.github/workflows/bench-image.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [runc, runsc]
+    env:
+      IMAGE: ghcr.io/cathedralai/cathedral-desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint the scripts
+        run: |
+          bash -n bench/test-image.sh bench/measure.sh
+          python3 -m py_compile bench/sway/desktop-supervisor bench/sway/desktop-bench bench/hotel_bench.py
+          python3 -I bench/hotel_bench.py --self-test
+      # The sealed hotels' gVisor (cathedral-sandbox room-kit/versions.lock, main 1b3f2c03 and the 29 Oct kit)
+      # and their runsc flags (room-kit/sealed/build-guest.sh ROOM_RUNSC_FLAGS).
+      - name: Install gVisor
+        if: matrix.runtime == 'runsc'
+        env:
+          GVISOR_RELEASE: '20261026.0'
+          GVISOR_TARBALL_SHA512: 26e4a327565f5da0f73261a6387e2c20f4695a232e330095a3111b70efd604fdf09d734e8cc8f714dbb5c5607ce8c87ea80b26df549d83a146f2efd5a1af448a
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/gvisor.tar.bz2 "https://storage.googleapis.com/gvisor/releases/release/${GVISOR_RELEASE}/x86_64/gvisor.tar.bz2"
+          echo "${GVISOR_TARBALL_SHA512}  /tmp/gvisor.tar.bz2" | sha512sum -c -
+          mkdir /tmp/gvisor && tar -xjf /tmp/gvisor.tar.bz2 -C /tmp/gvisor
+          sudo cp -a /tmp/gvisor/runsc /tmp/gvisor/gvisor-bin /usr/local/bin/
+          sudo chmod 755 /usr/local/bin/runsc
+          sudo python3 - <<'EOF'
+          import json, os
+          path = "/etc/docker/daemon.json"
+          doc = json.load(open(path)) if os.path.exists(path) else {}
+          doc.setdefault("runtimes", {})["runsc"] = {
+              "path": "/usr/local/bin/runsc",
+              "runtimeArgs": ["--platform=systrap", "--overlay2=none", "--net-raw"],
+          }
+          json.dump(doc, open(path, "w"), indent=2)
+          EOF
+          sudo systemctl restart docker
+          docker info --format '{{json .Runtimes}}'
+          /usr/local/bin/runsc --version | head -1
+      - name: Build the bench image
+        run: docker build -t bench-sway:ci bench/sway
+      - name: Image size and desktop packages
+        run: |
+          docker image inspect bench-sway:ci --format '{{.Size}}' | awk '{printf "image size %.0f MiB\n", $1/1048576}'
+          docker run --rm --network none bench-sway:ci \
+            awk -F'\t' '$1 ~ /^(sway|wayvnc|libwlroots.*|libneatvnc.*|chromium|waybar|foot|python3)$/' /usr/share/desktop-bench/packages.tsv
+      - name: Smoke test
+        env:
+          RUNTIME: ${{ matrix.runtime }}
+        run: bash bench/test-image.sh bench-sway:ci "$RUNTIME" "$RUNNER_TEMP/bench-$RUNTIME"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bench-${{ matrix.runtime }}
+          path: ${{ runner.temp }}/bench-${{ matrix.runtime }}
+          retention-days: 14
+          if-no-files-found: warn
+      # Only the image the gVisor leg just tested is pushed, and only from a feature/bench-* branch.
+      - name: Push the tested image as a bench tag
+        if: github.event_name == 'push' && matrix.runtime == 'runsc'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="$IMAGE:bench-sway-${GITHUB_SHA::12}"
+          printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag bench-sway:ci "$tag"
+          docker push "$tag"
+          # Read the digest back from the registry (as publish-image.yml does): it is what a hotel pulls.
+          manifest=$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest}}')
+          media=$(jq -r .mediaType <<<"$manifest")
+          digest=$(jq -r .digest <<<"$manifest")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no digest for $tag" >&2; exit 1; }
+          # Pull it back by digest and check the start argv a room will run.
+          docker rmi "$tag" >/dev/null
+          docker pull -q "$IMAGE@$digest"
+          cmd=$(docker image inspect "$IMAGE@$digest" --format '{{json .Config.Entrypoint}} {{json .Config.Cmd}}')
+          [ "$cmd" = 'null ["/usr/local/bin/desktop-supervisor"]' ] || { echo "unexpected start argv: $cmd" >&2; exit 1; }
+          {
+            echo "### M-S bench image (not a product image)"
+            echo
+            echo "- tag: \`$tag\`"
+            echo "- digest: \`$digest\` ($media)"
+            echo "- start argv: \`[\"/usr/local/bin/desktop-supervisor\"]\` (entrypoint null, CMD only)"
+            echo "- use by digest only, from BENCH-M-S.md; never in a catalog template"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "BENCH_IMAGE=$IMAGE@$digest"
