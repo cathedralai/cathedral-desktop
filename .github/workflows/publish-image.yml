@@ -6,6 +6,11 @@ name: publish-image
 
 on:
   workflow_dispatch:
+    inputs:
+      pool_base:
+        description: 'Optional: build the pool variant FROM this already published digest (sha256:<64 hex>), for example the live desktop, instead of the image this run pushes'
+        required: false
+        default: ''
   push:
     tags: ['image-v*']
 
@@ -55,17 +60,24 @@ jobs:
           echo "$IMAGE@$digest"
           echo "ref=$IMAGE@$digest" >> "$GITHUB_OUTPUT"
 
-      # The pool variant (AB#894, pool/Dockerfile): the image above, named by the digest just read back,
-      # with only CMD changed, under its own tag. The image above, its CMD and its tag are unchanged.
+      # The pool variant (AB#894, pool/Dockerfile): the image above, named by the digest just read back, or
+      # the published digest given as pool_base, with only CMD changed, under its own tag. The image above,
+      # its CMD and its tag are unchanged.
       - name: Build and push the pool variant
         env:
-          BASE: ${{ steps.desktop.outputs.ref }}
+          BUILT: ${{ steps.desktop.outputs.ref }}
+          POOL_BASE: ${{ inputs.pool_base }}
         run: |
           set -euo pipefail
+          BASE="$BUILT"; TAG="pool-$GITHUB_SHA"
+          if [ -n "$POOL_BASE" ]; then
+            [[ "$POOL_BASE" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "pool_base must be sha256:<64 hex>" >&2; exit 1; }
+            BASE="$IMAGE@$POOL_BASE"; TAG="pool-${POOL_BASE:7:12}"
+          fi
           docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
-            --file pool/Dockerfile --build-arg "BASE=$BASE" --tag "$IMAGE:pool-$GITHUB_SHA" --push pool
-          digest="$(docker buildx imagetools inspect "$IMAGE:pool-$GITHUB_SHA" --format '{{json .Manifest}}' | jq -r .digest)"
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no digest for $IMAGE:pool-$GITHUB_SHA" >&2; exit 1; }
+            --file pool/Dockerfile --build-arg "BASE=$BASE" --tag "$IMAGE:$TAG" --push pool
+          digest="$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' | jq -r .digest)"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no digest for $IMAGE:$TAG" >&2; exit 1; }
           # The same filesystem layers and the same config except CMD, read back from the registry. The
           # hotel's argv is ENTRYPOINT plus CMD, so there must be no ENTRYPOINT.
           image() { docker buildx imagetools inspect "$1" --format '{{json .Image}}'; }
@@ -80,7 +92,7 @@ jobs:
             echo
             echo "### cathedral-desktop pool variant"
             echo
-            echo "- tag: \`$IMAGE:pool-$GITHUB_SHA\`"
+            echo "- tag: \`$IMAGE:$TAG\`"
             echo "- digest: \`$digest\`"
             echo "- base: \`$BASE\` (same layers, only CMD changed)"
             echo "- allowlist argv: \`[\"desktop-up\", \"--foreground\", \"--vnc-auth\", \"none\"]\`"

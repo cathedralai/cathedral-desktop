@@ -33,13 +33,15 @@ class ImageCmdTest(unittest.TestCase):
         self.assertEqual(instructions(ROOT / "pool" / "Dockerfile"),
                          [("ARG", "BASE"), ("FROM", "${BASE}"), ("CMD", json.dumps(POOL_CMD))])
 
-    def test_publish_pushes_both_tags_and_builds_pool_from_the_pushed_digest(self):
+    def test_publish_pushes_both_tags_and_builds_pool_from_a_digest(self):
         workflow = (ROOT / ".github" / "workflows" / "publish-image.yml").read_text()
         self.assertIn('--tag "$IMAGE:$GITHUB_SHA" --push .', workflow)
-        self.assertIn('--file pool/Dockerfile --build-arg "BASE=$BASE" --tag "$IMAGE:pool-$GITHUB_SHA" --push pool',
-                      workflow)
+        self.assertIn('--file pool/Dockerfile --build-arg "BASE=$BASE" --tag "$IMAGE:$TAG" --push pool', workflow)
+        # By default the base is the digest this run pushed; pool_base names an already published one.
         self.assertIn('echo "ref=$IMAGE@$digest" >> "$GITHUB_OUTPUT"', workflow)
-        self.assertIn("BASE: ${{ steps.desktop.outputs.ref }}", workflow)
+        self.assertIn("BUILT: ${{ steps.desktop.outputs.ref }}", workflow)
+        self.assertIn('BASE="$BUILT"; TAG="pool-$GITHUB_SHA"', workflow)
+        self.assertIn('BASE="$IMAGE@$POOL_BASE"; TAG="pool-${POOL_BASE:7:12}"', workflow)
         # The registry check names both CMDs.
         self.assertIn(json.dumps(DESKTOP_CMD), workflow)
         self.assertIn(json.dumps(POOL_CMD), workflow)

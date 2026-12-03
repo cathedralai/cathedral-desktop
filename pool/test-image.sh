@@ -25,7 +25,7 @@ PY
 echo 'Pool image is the base with only CMD changed'
 
 # Its own CMD with no network. Readiness is read the way cathedral-sandbox's allowlist entry reads it: one
-# docker exec of the probe argv every 100 ms.
+# docker exec of the probe argv (spec 2a's, exactly) every 100 ms.
 name="pool-desktop-$RANDOM"
 NAMES+=("$name")
 docker run -d --runtime "$RUNTIME" --network none --name "$name" "$POOL" >/dev/null
@@ -33,7 +33,7 @@ start=$SECONDS
 ready=0
 for _ in $(seq 1 300); do
   [ "$(docker inspect "$name" --format '{{.State.Running}}')" = true ] || break
-  if docker exec "$name" grep -qx ready /run/desktop/state; then ready=1; break; fi
+  if docker exec "$name" sh -c 'grep -qx ready /run/desktop/state'; then ready=1; break; fi
   sleep 0.1
 done
 if [ "$ready" != 1 ]; then docker logs "$name" >&2 || true; echo "pool desktop did not report ready" >&2; exit 1; fi
