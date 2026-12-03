@@ -77,7 +77,7 @@ jobs:
         run: |
           docker image inspect bench-sway:ci --format '{{.Size}}' | awk '{printf "image size %.0f MiB\n", $1/1048576}'
           docker run --rm --network none bench-sway:ci \
-            grep -E '^(sway|wayvnc|libwlroots[^\t]*|libneatvnc[^\t]*|chromium|waybar|foot|python3)\t' /usr/share/desktop-bench/packages.tsv
+            awk -F'\t' '$1 ~ /^(sway|wayvnc|libwlroots.*|libneatvnc.*|chromium|waybar|foot|python3)$/' /usr/share/desktop-bench/packages.tsv
       - name: Smoke test
         env:
           RUNTIME: ${{ matrix.runtime }}
