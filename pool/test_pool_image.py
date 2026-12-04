@@ -12,6 +12,9 @@ DESKTOP_CMD = ["desktop-up", "--tunnel", "--foreground"]
 POOL_CMD = ["desktop-up", "--foreground", "--vnc-auth", "none", "--web-listen", "127.0.0.1"]
 # cathedral-desktop 3a7bbe71 (publish run 45485629321): the API's live desktop and its allowlist entry.
 LIVE = "ghcr.io/cathedralai/cathedral-desktop@sha256:20f01a7562ed9ec894dbb6fb8904ff92b64d9b6c810d5bd3307fa063c2e2ec72"
+# pool/sway: Debian by digest (the product image's base) and the supervisor as the whole argv.
+SWAY_BASE = "debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2"
+SWAY_CMD = ["/usr/local/bin/desktop-supervisor"]
 
 
 def instructions(path):
@@ -43,7 +46,7 @@ class ImageCmdTest(unittest.TestCase):
         workflow = (ROOT / ".github" / "workflows" / "publish-image.yml").read_text()
         # The desktop image is built as before, and never in a pool run.
         self.assertIn('--tag "$IMAGE:$GITHUB_SHA" --push .', workflow)
-        self.assertEqual(workflow.count("if: inputs.target != 'pool'"), 2)
+        self.assertEqual(workflow.count("if: inputs.target != 'pool' && inputs.target != 'pool-sway'"), 2)
         # The pool run: main only, one tag, the base read from pool/Dockerfile.
         self.assertIn("if: inputs.target == 'pool' && github.ref != 'refs/heads/main'", workflow)
         self.assertIn("if: inputs.target == 'pool' && github.ref == 'refs/heads/main'", workflow)
@@ -52,6 +55,27 @@ class ImageCmdTest(unittest.TestCase):
         # The registry check names both CMDs.
         self.assertIn(json.dumps(DESKTOP_CMD), workflow)
         self.assertIn(json.dumps(POOL_CMD), workflow)
+
+    def test_sway_pool_image_cmd_is_the_supervisor_with_no_entrypoint(self):
+        steps = instructions(ROOT / "pool" / "sway" / "Dockerfile")
+        self.assertEqual(steps[0], ("FROM", SWAY_BASE))
+        self.assertEqual([w for w, _ in steps].count("FROM"), 1)
+        self.assertNotIn("ENTRYPOINT", [w for w, _ in steps])
+        self.assertEqual([json.loads(rest) for w, rest in steps if w == "CMD"], [SWAY_CMD])
+        self.assertIn(("COPY", "desktop-supervisor /usr/local/bin/"), steps)
+
+    def test_publish_builds_the_sway_pool_variant_alone_from_main_only_and_pushes_the_tested_image(self):
+        workflow = (ROOT / ".github" / "workflows" / "publish-image.yml").read_text()
+        self.assertIn("options: [desktop, pool, pool-sway]", workflow)
+        self.assertIn("if: inputs.target == 'pool-sway' && github.ref != 'refs/heads/main'", workflow)
+        self.assertEqual(workflow.count("if: inputs.target == 'pool-sway' && github.ref == 'refs/heads/main'"), 2)
+        build = workflow.index("docker build -t pool-sway:publish pool/sway")
+        test = workflow.index("bash pool/sway/test-image.sh pool-sway:publish runsc")
+        push = workflow.index('docker push "$tag"')
+        self.assertLess(build, test)
+        self.assertLess(test, push)
+        self.assertIn('tag="$IMAGE:pool-sway-$GITHUB_SHA"', workflow)
+        self.assertIn("null " + json.dumps(SWAY_CMD), workflow)
 
 
 if __name__ == "__main__":

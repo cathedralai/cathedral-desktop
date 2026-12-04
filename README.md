@@ -144,6 +144,24 @@ it prints `ss -ltnp` and the websockify command line in the pool room (every lis
 or ::1) and in the live desktop as a control (0.0.0.0:6080). `python3 pool/test_pool_image.py` checks
 both CMDs.
 
+### Sway pool variant (AB#894)
+
+`pool/sway/` is a second pool desktop: Sway (wlroots headless backend, pixman renderer, no display device,
+runs under gVisor), wayvnc on 127.0.0.1:5900, websockify on 127.0.0.1:6080 (RFB over WebSocket, the port
+`ctcli desktop` and the pool viewer dial), Chromium, foot and waybar, under `desktop-supervisor` as PID 1.
+It is the M-S bench image (PR61, `bench/sway` at 43b32fdc, benched on the sealed hotel nc-miner-test)
+without the bench tools: the supervisor and the Sway, foot and waybar configs are that commit's, byte for
+byte. Same contract as the pool variant above: `ready` in `/run/desktop/state` once the Sway IPC socket, an
+RFB greeting on 5900 and a 101 on 6080 answer; nothing beyond loopback; no tunnel; no VNC password; a dead
+Sway, wayvnc or websockify ends the room non-zero. CMD `["/usr/local/bin/desktop-supervisor"]`, no
+ENTRYPOINT.
+
+`publish-image` with target `pool-sway` (by hand, from main only) builds it, runs
+`bash pool/sway/test-image.sh IMAGE runsc` under the sealed hotels' gVisor, pushes that tested image as
+`ghcr.io/cathedralai/cathedral-desktop:pool-sway-<git sha>`, and pulls it back by digest to check the argv
+and the supervisor. CI runs the same test under runc and gVisor on every pull request. Its digest needs its
+own allowlist entry (with the ready probe) in cathedral-sandbox before any room can start it.
+
 ## Rebuild and check the fingerprint
 
 The desktop TEE box (`tee/`) is an AMD SEV-SNP guest. Its launch fingerprint is the MEASUREMENT the
@@ -199,7 +217,8 @@ What this does and does not show (details in `tee/build/README.md`):
 | `agent/cathedral_computer_use.py` | computer-use loop; by default one receipted exec per step (the room's `step`: input and screenshot), `--no-one-call-steps` for two |
 | `Dockerfile` | the prebuilt image: runs `desktop/bootstrap` at build, base image and cloudflared pinned |
 | `pool/Dockerfile` | the pool variant: the live image by digest, plus `desktop-up`, CMD with no tunnel, no VNC password and the page on localhost |
-| `.github/workflows/publish-image.yml` | builds and pushes the image (or, with target `pool`, only the pool variant) to GHCR, by hand only |
+| `pool/sway/` | the Sway pool variant: Sway headless, wayvnc and websockify on loopback, Chromium, `desktop-supervisor` as PID 1 |
+| `.github/workflows/publish-image.yml` | builds and pushes the image (or, with target `pool` or `pool-sway`, only that pool variant) to GHCR, by hand only |
 | `evidence/` | screenshots from live rooms |
 | `tee/` | the SEV-SNP desktop TEE box: boxd, rootfs, clients, verifiers, fingerprint tools and rebuild recipes |
 
