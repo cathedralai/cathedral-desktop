@@ -68,9 +68,10 @@ jobs:
             tee/rootfs/box-dhcp tee/rootfs/initrd-init-desktop tee/rootfs/launch-chip-box.sh
           python desktop/test_startup.py
           python desktop/test_settle_rules.py
-      - name: Image CMDs, desktop and pool variant (AB#894)
+      - name: Image CMDs, desktop and pool variants (AB#894)
         run: |
-          bash -n pool/test-image.sh
+          bash -n pool/test-image.sh pool/sway/test-image.sh
+          python -m py_compile pool/sway/desktop-supervisor
           python pool/test_pool_image.py
       - name: Chip-check launch script
         run: python tee/rootfs/test_launch_chip_box.py
@@ -232,3 +233,53 @@ jobs:
           SERVER: ${{ matrix.server }}
           RUNTIME: ${{ matrix.runtime }}
         run: bash desktop/test-image-smoke.sh cathedral-desktop:ci "$SERVER" "$RUNTIME"
+
+  # The Sway pool variant (AB#894): built from pool/sway and started by its own CMD under Docker's runtime
+  # and under the sealed hotels' gVisor (release and runsc flags as cathedral-sandbox's room kit), with no
+  # network and then on the default network. Unpublished; publish-image target pool-sway pushes it.
+  pool-sway-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [runc, runsc]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install gVisor
+        if: matrix.runtime == 'runsc'
+        env:
+          GVISOR_RELEASE: '20261026.0'
+          GVISOR_TARBALL_SHA512: 26e4a327565f5da0f73261a6387e2c20f4695a232e330095a3111b70efd604fdf09d734e8cc8f714dbb5c5607ce8c87ea80b26df549d83a146f2efd5a1af448a
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/gvisor.tar.bz2 "https://storage.googleapis.com/gvisor/releases/release/${GVISOR_RELEASE}/x86_64/gvisor.tar.bz2"
+          echo "${GVISOR_TARBALL_SHA512}  /tmp/gvisor.tar.bz2" | sha512sum -c -
+          mkdir /tmp/gvisor && tar -xjf /tmp/gvisor.tar.bz2 -C /tmp/gvisor
+          sudo cp -a /tmp/gvisor/runsc /tmp/gvisor/gvisor-bin /usr/local/bin/
+          sudo chmod 755 /usr/local/bin/runsc
+          sudo python3 - <<'EOF'
+          import json, os
+          path = "/etc/docker/daemon.json"
+          doc = json.load(open(path)) if os.path.exists(path) else {}
+          doc.setdefault("runtimes", {})["runsc"] = {
+              "path": "/usr/local/bin/runsc",
+              "runtimeArgs": ["--platform=systrap", "--overlay2=none", "--net-raw"],
+          }
+          json.dump(doc, open(path, "w"), indent=2)
+          EOF
+          sudo systemctl restart docker
+          /usr/local/bin/runsc --version | head -1
+      - name: Build the Sway pool variant
+        run: docker build -t pool-sway:ci pool/sway
+      - name: Image size and desktop packages
+        run: |
+          docker image inspect pool-sway:ci --format '{{.Size}}' | awk '{printf "image size %.0f MiB\n", $1/1048576}'
+          docker run --rm --network none pool-sway:ci \
+            awk -F'\t' '$1 ~ /^(sway|wayvnc|websockify|libwlroots.*|libneatvnc.*|chromium|waybar|foot|python3)$/' /usr/share/desktop-pool/packages.tsv
+      - name: Start by its own CMD, no network then default network
+        env:
+          RUNTIME: ${{ matrix.runtime }}
+        run: bash pool/sway/test-image.sh pool-sway:ci "$RUNTIME"
