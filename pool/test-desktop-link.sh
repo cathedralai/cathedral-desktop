@@ -82,7 +82,7 @@ assert re.match(r"^https://[a-z0-9-]+\.trycloudflare\.com/#p=", d["url"]), d["ur
 assert d["url"] == f"{base}/#p={pw}&room={room}" == urlfile, "url"
 PY
 [ "$(x tail -c 1 /work/desktop-url.txt | od -An -c | tr -d ' ')" = '\n' ] || fail "desktop-url.txt has no trailing newline"
-[ "$(x wc -l < /work/desktop.json)" -eq 1 ] || fail "desktop.json is not one line"
+[ "$(x sh -c 'wc -l < /work/desktop.json')" -eq 1 ] || fail "desktop.json is not one line"
 ok "stub tunnel: exit 0, desktop.json has the five keys in desktop-up's order, url equals desktop-url.txt"
 
 [ "$(rfb 5902)" = "RFB 003.008 types [2]" ] || fail "5902 does not offer VNC password only: $(rfb 5902)"
