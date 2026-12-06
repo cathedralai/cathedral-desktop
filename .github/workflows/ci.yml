@@ -73,6 +73,13 @@ jobs:
           bash -n pool/test-image.sh pool/sway/test-image.sh
           python -m py_compile pool/sway/desktop-supervisor
           python pool/test_pool_image.py
+      - name: desktop-link text and arguments
+        run: |
+          sh -n pool/desktop-link
+          bash -n pool/test-desktop-link.sh
+          shellcheck -s sh pool/desktop-link
+          shellcheck pool/test-desktop-link.sh
+          python pool/test_desktop_link.py
       - name: Chip-check launch script
         run: python tee/rootfs/test_launch_chip_box.py
       - name: Browser verifier
@@ -233,6 +240,45 @@ jobs:
           SERVER: ${{ matrix.server }}
           RUNTIME: ${{ matrix.runtime }}
         run: bash desktop/test-image-smoke.sh cathedral-desktop:ci "$SERVER" "$RUNTIME"
+
+  # desktop-link (spec 8.2): the claim-time link step in a pool room started by its own CMD, with no
+  # network, under Docker's runtime and gVisor. A stub cloudflared stands in for the real tunnel, which
+  # cannot reach the internet with the network off. Unpublished: nothing here pushes an image.
+  pool-desktop-link:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [runc, runsc]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install gVisor
+        if: matrix.runtime == 'runsc'
+        env:
+          GVISOR_RELEASE: '20261005.0'
+          GVISOR_TARBALL_SHA512: 79869ae9a589355a46d46fdac068d9a954e741741ffe77c64e38c56ea955498c1cb04e9bce44e1cce5155333e6b76bee72347c6661bb7c78fd2fe3aad198c8fe
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/gvisor.tar.bz2 "https://storage.googleapis.com/gvisor/releases/release/${GVISOR_RELEASE}/x86_64/gvisor.tar.bz2"
+          echo "${GVISOR_TARBALL_SHA512}  /tmp/gvisor.tar.bz2" | sha512sum -c -
+          mkdir /tmp/gvisor && tar -xjf /tmp/gvisor.tar.bz2 -C /tmp/gvisor
+          sudo cp -a /tmp/gvisor/runsc /tmp/gvisor/gvisor-bin /usr/local/bin/
+          sudo chmod 755 /usr/local/bin/runsc
+          sudo /usr/local/bin/runsc install
+          sudo systemctl restart docker
+          docker info --format '{{json .Runtimes}}'
+      - name: Build the pool image
+        run: |
+          base="$(sed -n 's/^FROM //p' pool/Dockerfile)"
+          docker pull -q "$base"
+          docker build -f pool/Dockerfile -t cathedral-desktop:ci-pool .
+      - name: desktop-link in a pool room, no network
+        env:
+          RUNTIME: ${{ matrix.runtime }}
+        run: bash pool/test-desktop-link.sh cathedral-desktop:ci-pool "$RUNTIME"
 
   # The Sway pool variant (AB#894): built from pool/sway and started by its own CMD under Docker's runtime
   # and under the sealed hotels' gVisor (release and runsc flags as cathedral-sandbox's room kit), with no
