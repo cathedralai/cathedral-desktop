@@ -113,7 +113,10 @@ ok "every listener is loopback"
 x env DISPLAY=:1 xdotool mousemove 123 234
 case "$(x env DISPLAY=:1 xdotool getmouselocation)" in *"x:123 y:234"*) ;; *) fail "xdotool does not move the pointer" ;; esac
 x env DISPLAY=:1 xhost >/dev/null || fail "xhost fails"
-x shot --b64 | tr -d '\n' | base64 -d | head -c 8 | od -An -tx1 | tr -d ' \n' | grep -q 89504e470d0a1a0a || fail "shot --b64 is not a PNG"
+png="$(mktemp)"
+x shot --b64 | tr -d '\n' | base64 -d > "$png" || fail "shot --b64 failed"
+[ "$(head -c 8 "$png" | od -An -tx1 | tr -d ' \n')" = 89504e470d0a1a0a ] || fail "shot --b64 is not a PNG"
+rm -f "$png"
 ok "display and viewer processes unchanged (was: $before_mouse); xdotool, xhost, shot work"
 
 # 4. Run twice: the same processes, no second x11vnc, websockify or tunnel; same password.
