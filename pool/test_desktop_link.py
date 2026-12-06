@@ -21,7 +21,7 @@ class DesktopLinkTest(unittest.TestCase):
 
     def test_no_em_dash_and_no_credentials_in_text(self):
         text = SCRIPT.read_text()
-        self.assertNotIn("—", text)
+        self.assertNotIn(chr(0x2014), text)
         self.assertNotIn("api_key", text.lower())
 
     def test_bad_or_missing_room_id_exits_2(self):
