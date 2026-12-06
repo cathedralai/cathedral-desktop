@@ -1,0 +1,215 @@
+#!/bin/sh
+# desktop-link v1 (tunnel-v1): give an already running X11 pool room (image 2bbb6194) a password-protected
+# public link, at claim time, without touching its display or its console viewer.
+#
+# The pool image starts `desktop-up --foreground --vnc-auth none --web-listen 127.0.0.1`: Xtigervnc is
+# display :1 and the RFB server on 5901 with security type None, and the branded page is on 6080. Neither
+# can change without ending the room. So this adds a second pair beside them, only for the tunnel:
+#   x11vnc 127.0.0.1:5902 (VNC password, scrapes :1)  ->  websockify 127.0.0.1:6081  ->  cloudflared
+# and writes /work/desktop-url.txt and /work/desktop.json in the image start's format (desktop-up).
+#
+# Called by the API as (same lock, wait and timeout as the other starts):
+#   flock -o -w 150 /run/cathedral-desktop-start.lock sh -c "<this text>" <sandbox_id>
+# or, from a file: desktop-link --room <sandbox_id>  (or: desktop-link <sandbox_id>)
+#
+# Exit codes: 0 link written and verified; 2 bad or missing room id; 3 desktop not ready;
+#             4 local services (x11vnc, websockify) failed; 5 no tunnel link; 6 link files failed the check.
+# Output: one line on success, one short line on failure. The password and the link are never printed.
+# This text is frozen as tunnel-v1: a change ships as tunnel-v2 next to it, never as an edit (the API matches
+# an attempt by the digest of this exact text).
+set -u
+umask 077
+
+ROOM=""
+if [ "${1:-}" = --room ]; then ROOM="${2:-}"
+elif [ -n "${1:-}" ]; then ROOM="$1"
+else
+  # With sh -c "<text>" <id>, the id arrives as $0.
+  case "$0" in */*|desktop-link|sh|dash|bash|-*) ;; *) ROOM="$0" ;; esac
+fi
+case "$ROOM" in
+  ''|*[!A-Za-z0-9._-]*) echo "desktop-link: a sandbox id is required (e.g. desktop-link --room ID)" >&2; exit 2 ;;
+esac
+
+RES="${DESKTOP_RES:-1280x800}"
+SERVER=tigervnc
+RUN=/run/desktop
+PW_FILE=/work/vnc-password
+PASS_STORE="$RUN/vncpass-link"
+X_PID="$RUN/link-x11vnc.pid"; X_LOG="$RUN/link-x11vnc.log"
+W_PID="$RUN/link-websockify.pid"; W_LOG="$RUN/link-websockify.log"
+C_PID="$RUN/link-cloudflared.pid"; C_LOG="$RUN/link-cloudflared.log"
+G_PID="$RUN/link-watch.pid"
+URL_FILE=/work/desktop-url.txt
+JSON_FILE=/work/desktop.json
+
+# Process liveness that survives pid reuse and zombies (pid 1 in a sealed room never reaps): a pid file
+# holds "<pid> <start time>", and a process counts only when both match and it is not a zombie.
+# Shared by this script and its watcher, so it is one text.
+# shellcheck disable=SC2016  # the text is evaluated later, here and in the watcher
+LIB='
+pstart() { sed "s/.*) //" "/proc/$1/stat" 2>/dev/null | cut -d" " -f1,20; }
+alive() {
+  [ -s "$1" ] || return 1
+  read -r ap at < "$1" || return 1
+  acur="$(pstart "$ap")"
+  [ -n "$acur" ] || return 1
+  [ "${acur%% *}" != Z ] && [ "${acur#* }" = "$at" ]
+}
+'
+eval "$LIB"
+
+# 1. Never write the state file, and never start on a desktop that is not up.
+if [ "$(cat "$RUN/state" 2>/dev/null)" != ready ] || ! DISPLAY=:1 xdpyinfo >/dev/null 2>&1; then
+  echo "desktop-link: the desktop is not ready" >&2
+  exit 3
+fi
+export DISPLAY=:1
+
+STARTED=""     # pid files of processes this run started, stopped again on failure
+DONE=0
+stop_pidfile() {
+  sp=""; [ -s "$1" ] && read -r sp _ < "$1"
+  case "$sp" in ''|*[!0-9]*) rm -f "$1"; return 0 ;; esac
+  # Each child runs under setsid, so its pid is its group: take its children too.
+  kill -TERM -- "-$sp" 2>/dev/null || kill -TERM "$sp" 2>/dev/null || true
+  sleep 0.2
+  kill -KILL -- "-$sp" 2>/dev/null || kill -KILL "$sp" 2>/dev/null || true
+  rm -f "$1"
+}
+# shellcheck disable=SC2329  # runs from the EXIT trap
+cleanup() {
+  [ "$DONE" = 1 ] && return 0
+  rm -f "$JSON_FILE" "$URL_FILE"
+  for sf in $STARTED; do stop_pidfile "$sf"; done
+}
+trap cleanup EXIT
+trap 'exit 1' TERM INT
+
+# launch PIDFILE LOGFILE CMD...: detached, no inherited descriptors, so the exec that ran us can return.
+launch() {
+  lpf="$1"; llf="$2"; shift 2
+  setsid "$@" < /dev/null > "$llf" 2>&1 &
+  lpid=$!
+  sleep 0.3
+  echo "$lpid $(pstart "$lpid" | cut -d' ' -f2)" > "$lpf"
+  alive "$lpf" || { rm -f "$lpf"; return 1; }
+  case " $STARTED " in *" $lpf "*) ;; *) STARTED="$STARTED $lpf" ;; esac
+  return 0
+}
+
+# 2. A retained link must never stand in for a running tunnel.
+rm -f "$JSON_FILE" "$URL_FILE"
+mkdir -p /work "$RUN"
+
+# 3. Same password file as the image start, so `ctdesk url` and customer code keep working.
+if [ ! -s "$PW_FILE" ]; then
+  head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 12 > "$PW_FILE"
+  chmod 600 "$PW_FILE"
+fi
+PW="$(cat "$PW_FILE")"
+if [ -z "$PW" ]; then echo "desktop-link: no room password" >&2; exit 4; fi
+
+# 4. The standard VNC password file for x11vnc. A changed password restarts only our own x11vnc.
+x11vnc -storepasswd "$PW" "$PASS_STORE.new" > /dev/null 2>&1
+if [ ! -s "$PASS_STORE.new" ]; then echo "desktop-link: could not store the room password" >&2; exit 4; fi
+if ! cmp -s "$PASS_STORE.new" "$PASS_STORE"; then
+  alive "$X_PID" && stop_pidfile "$X_PID"
+  mv -f "$PASS_STORE.new" "$PASS_STORE"
+else
+  rm -f "$PASS_STORE.new"
+fi
+
+# 5. The tunnel's own RFB server and page. Reused when already running, so a retry adds nothing.
+alive "$X_PID" || launch "$X_PID" "$X_LOG" x11vnc -display :1 -rfbauth "$PASS_STORE" -rfbport 5902 -localhost \
+  -forever -shared -noxdamage -defer 5 -wait 5 -quiet || { echo "desktop-link: x11vnc did not start" >&2; exit 4; }
+WEB=/usr/share/novnc; [ -f /opt/desktop/web/index.html ] && WEB=/opt/desktop/web
+alive "$W_PID" || launch "$W_PID" "$W_LOG" websockify --web "$WEB" 127.0.0.1:6081 localhost:5902 \
+  || { echo "desktop-link: websockify did not start" >&2; exit 4; }
+
+# 6. Wait up to 5 s for an RFB greeting on 5902 and HTTP 200 on 6081.
+rfb_greets() {
+  python3 -c '
+import socket, sys
+try:
+    s = socket.create_connection(("127.0.0.1", 5902), timeout=2)
+    sys.exit(0 if s.recv(12).startswith(b"RFB ") else 1)
+except OSError:
+    sys.exit(1)' 2>/dev/null
+}
+i=0
+while [ "$i" -lt 25 ]; do
+  if rfb_greets && [ "$(curl -s -o /dev/null -m 2 -w '%{http_code}' http://127.0.0.1:6081/ 2>/dev/null)" = 200 ]; then break; fi
+  sleep 0.2; i=$((i + 1))
+done
+if [ "$i" -ge 25 ]; then echo "desktop-link: the tunnel's local services did not answer" >&2; exit 4; fi
+
+# 7. The quick tunnel, to 6081 only. The error line names the API host (Post "https://api.trycloudflare.com/
+# tunnel"), which is not a link. Retry until DESKTOP_TUNNEL_WAIT seconds (default 45), as the image start does:
+# egress may open just after the claim.
+tunnel_url() {
+  grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$C_LOG" 2>/dev/null | grep -v '^https://api\.trycloudflare\.com$' | head -n 1
+}
+BASE=""
+if alive "$C_PID"; then BASE="$(tunnel_url)"; fi
+if [ -z "$BASE" ]; then
+  alive "$G_PID" && stop_pidfile "$G_PID"
+  deadline=$(( $(date +%s) + ${DESKTOP_TUNNEL_WAIT:-45} ))
+  while :; do
+    stop_pidfile "$C_PID"
+    if launch "$C_PID" "$C_LOG" cloudflared tunnel --no-autoupdate --url http://127.0.0.1:6081; then
+      n=0
+      while [ "$n" -lt 150 ]; do
+        BASE="$(tunnel_url)"
+        [ -n "$BASE" ] && break
+        alive "$C_PID" || break
+        sleep 0.2; n=$((n + 1))
+      done
+    fi
+    [ -n "$BASE" ] && break
+    [ "$(date +%s)" -lt "$deadline" ] || break
+    sleep 1
+  done
+fi
+if [ -z "$BASE" ]; then echo "desktop-link: no tunnel link" >&2; exit 5; fi
+
+# 8. The link files, in the image start's format. The password rides in the fragment, as there.
+umask 022
+printf '%s\n' "${BASE}/#p=${PW}&room=${ROOM}" > "$URL_FILE"
+# Same writer as desktop-up. The link is read from the file, not argv, so it is not in a process list.
+python3 - "$ROOM" "$RES" "$SERVER" "$URL_FILE" <<'JSON' > "$JSON_FILE"
+import datetime, json, sys
+url = open(sys.argv[4]).read().rstrip("\n")
+print(json.dumps(dict(url=url, room=sys.argv[1], display=sys.argv[2], server=sys.argv[3],
+                     started_at=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))))
+JSON
+umask 077
+
+# 9. When the tunnel process ends, remove both files: a retained link must never stand in for a tunnel.
+if ! alive "$G_PID"; then
+  # shellcheck disable=SC2016
+  launch "$G_PID" "$RUN/link-watch.log" sh -c "$LIB"'
+while alive "$1"; do sleep 2; done
+rm -f /work/desktop.json /work/desktop-url.txt' sh "$C_PID" || { echo "desktop-link: watcher did not start" >&2; exit 4; }
+fi
+
+# 10. The DESKTOP_IMAGE_PROBE checks: parses, room is this room, https, and equals desktop-url.txt.
+if ! python3 - "$ROOM" "$JSON_FILE" "$URL_FILE" <<'CHECK'
+import json, sys
+room, jpath, upath = sys.argv[1:4]
+try:
+    d = json.load(open(jpath))
+    url = d["url"]
+    ok = (sorted(d) == ["display", "room", "server", "started_at", "url"] and d["room"] == room
+          and isinstance(url, str) and url.startswith("https://") and open(upath).read().strip() == url)
+except (OSError, ValueError, KeyError, TypeError):
+    ok = False
+sys.exit(0 if ok else 1)
+CHECK
+then
+  echo "desktop-link: the link files failed the check" >&2
+  exit 6
+fi
+DONE=1
+echo "desktop-link: ok"
+exit 0
