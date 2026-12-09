@@ -45,6 +45,22 @@ test("AnthropicComputerAdapter fuses multi-action turn + trailing screenshot int
     // cursor_position uses last cursor reported by the batch response.
     const posRes = await adapter.handle({ id: "tu_pos", input: { action: "cursor_position" } });
     assert.equal(posRes.content[0].text, "X=420,Y=210");
+
+    // left_click_drag must emit #2584 wire schema (start_x/start_y + x/y, not end_x/end_y).
+    const dragRes = await adapter.handle({
+      id: "tu_drag",
+      input: { action: "left_click_drag", start_coordinate: [10, 20], coordinate: [300, 250] },
+    });
+    assert.notEqual(dragRes.is_error, true);
+    const dragReq = mock.state.requests.filter((r) => r.path.endsWith("/desktop/input")).at(-1);
+    assert.deepEqual(dragReq.body.actions[0], {
+      type: "drag",
+      start_x: 10,
+      start_y: 20,
+      x: 300,
+      y: 250,
+      button: "left",
+    });
   } finally {
     await mock.close();
   }

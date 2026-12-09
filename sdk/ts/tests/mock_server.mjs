@@ -28,6 +28,7 @@ export async function startMockServer() {
     expiresAt: null,
     remainingSeconds: 0,
     expiredAutoHandback: false,
+    retryAfterMs: 25,
     createPollsRemaining: 1,
     deletePollsRemaining: 1,
     port6080Enabled: true,
@@ -211,7 +212,7 @@ export async function startMockServer() {
         sendJson(409, {
           detail: {
             error: "desktop_human_in_control",
-            retry_after_ms: 25,
+            retry_after_ms: state.retryAfterMs,
             lease_expires_at: state.expiresAt,
             holder: state.holder,
             lease_id: state.leaseId,
@@ -250,7 +251,7 @@ export async function startMockServer() {
         sendJson(409, {
           detail: {
             error: "desktop_human_in_control",
-            retry_after_ms: 25,
+            retry_after_ms: state.retryAfterMs,
             lease_expires_at: state.expiresAt,
             holder: state.holder,
             lease_id: state.leaseId,
@@ -265,6 +266,31 @@ export async function startMockServer() {
       }
       const rid = nextReceipt();
       const actions = Array.isArray(jsonBody?.actions) ? jsonBody.actions : [];
+      // Enforce polariscomputer#2584 DesktopAction schema (extra="forbid") on drag actions.
+      const allowedActionKeys = new Set([
+        "type", "x", "y", "start_x", "start_y", "path", "button", "count",
+        "modifiers", "direction", "amount", "delta_x", "delta_y", "text",
+        "delay_ms", "key", "keys", "duration_ms",
+      ]);
+      for (const act of actions) {
+        for (const k of Object.keys(act)) {
+          if (!allowedActionKeys.has(k)) {
+            sendJson(422, { detail: { error: "validation_error", message: `Extra inputs are not permitted: ${k}` } });
+            return;
+          }
+        }
+        if (act.type === "drag") {
+          if (act.path !== undefined) {
+            if (!Array.isArray(act.path) || act.path.length < 2 || !act.path.every((pt) => Array.isArray(pt) && pt.length === 2)) {
+              sendJson(422, { detail: { error: "validation_error", message: "drag path must be list of [x, y] tuples" } });
+              return;
+            }
+          } else if (act.x === undefined || act.y === undefined) {
+            sendJson(422, { detail: { error: "validation_error", message: "drag requires x and y (or path)" } });
+            return;
+          }
+        }
+      }
       const includeShot = Boolean(jsonBody?.include_screenshot);
       const fmt = jsonBody?.screenshot_format === "jpeg" ? "jpeg" : "png";
       const bytes = fmt === "jpeg" ? TINY_JPEG : TINY_PNG;
@@ -405,7 +431,11 @@ export async function startMockServer() {
       sendJson(200, { receipts: [{ id: "rcpt-0001", action: "create" }] });
       return;
     }
-    if (req.method === "POST" && url.pathname === "/v1/sandboxes/sb-test-001/receipts/verify") {
+    if (url.pathname === "/v1/sandboxes/sb-test-001/receipts/verify") {
+      if (req.method !== "GET") {
+        sendJson(405, { detail: { error: "method_not_allowed", message: "Method Not Allowed" } });
+        return;
+      }
       sendJson(200, { verified: true, checked: 1 });
       return;
     }

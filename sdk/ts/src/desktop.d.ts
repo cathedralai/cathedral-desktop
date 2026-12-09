@@ -76,11 +76,12 @@ export interface ClickOptions extends BatchOptions {
 export interface DragOptions extends BatchOptions {
   startX?: number;
   startY?: number;
+  x?: number;
+  y?: number;
   endX?: number;
   endY?: number;
-  path?: Array<{ x: number; y: number }>;
+  path?: Array<[number, number] | { x: number; y: number }>;
   button?: "left" | "right" | "middle";
-  steps?: number;
 }
 
 export interface ScrollOptions extends BatchOptions {

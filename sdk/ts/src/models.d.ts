@@ -126,11 +126,10 @@ export type DesktopAction =
       type: "drag";
       start_x?: number;
       start_y?: number;
-      end_x?: number;
-      end_y?: number;
-      path?: Array<{ x: number; y: number }>;
+      x?: number;
+      y?: number;
+      path?: Array<[number, number]>;
       button?: "left" | "right" | "middle";
-      steps?: number;
     }
   | {
       type: "scroll";

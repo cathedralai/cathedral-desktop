@@ -26,6 +26,7 @@ import {
 
 const SANDBOX_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SIZE_RE = /^sealed-(\d+)x(\d+)$/;
+const MAX_TAKEOVER_POLL_MS = 2000;
 const INSPECT_CUSTOM = Symbol.for("nodejs.util.inspect.custom");
 
 /**
@@ -123,11 +124,25 @@ export const X11_EXEC_FALLBACK_HELPER = [
   "                run_xdo(['mouseup', BUTTONS.get(act.get('button', 'left'), '1')], env)",
   "            elif t == 'drag':",
   "                btn = BUTTONS.get(act.get('button', 'left'), '1')",
-  "                pts = act.get('path') or [{'x': act['start_x'], 'y': act['start_y']}, {'x': act['end_x'], 'y': act['end_y']}]",
-  "                run_xdo(['mousemove', '--sync', str(sx(pts[0]['x'])), str(sy(pts[0]['y']))], env)",
-  "                run_xdo(['mousedown', btn], env)",
-  "                for pt in pts[1:]: run_xdo(['mousemove', '--sync', str(sx(pt['x'])), str(sy(pt['y']))], env)",
-  "                run_xdo(['mouseup', btn], env)",
+  "                raw_pts = act.get('path')",
+  "                if raw_pts:",
+  "                    pts = [(p[0], p[1]) if isinstance(p, (list, tuple)) else (p['x'], p['y']) for p in raw_pts]",
+  "                else:",
+  "                    end_x = act['x'] if act.get('x') is not None else act['end_x']",
+  "                    end_y = act['y'] if act.get('y') is not None else act['end_y']",
+  "                    if act.get('start_x') is not None and act.get('start_y') is not None:",
+  "                        pts = [(act['start_x'], act['start_y']), (end_x, end_y)]",
+  "                    else:",
+  "                        pts = [(end_x, end_y)]",
+  "                if len(pts) >= 2:",
+  "                    run_xdo(['mousemove', '--sync', str(sx(pts[0][0])), str(sy(pts[0][1]))], env)",
+  "                    run_xdo(['mousedown', btn], env)",
+  "                    for px, py in pts[1:]: run_xdo(['mousemove', '--sync', str(sx(px)), str(sy(py))], env)",
+  "                    run_xdo(['mouseup', btn], env)",
+  "                else:",
+  "                    run_xdo(['mousedown', btn], env)",
+  "                    run_xdo(['mousemove', '--sync', str(sx(pts[0][0])), str(sy(pts[0][1]))], env)",
+  "                    run_xdo(['mouseup', btn], env)",
   "            elif t == 'scroll':",
   "                if act.get('x') is not None and act.get('y') is not None:",
   "                    run_xdo(['mousemove', '--sync', str(sx(act['x'])), str(sy(act['y']))], env)",
@@ -569,7 +584,11 @@ export class Desktop {
           }
           await this.waitForAgentControl({
             timeoutMs: options.timeoutMs ?? this.takeoverTimeoutMs,
-            pollIntervalMs: options.pollIntervalMs ?? err.retryAfterMs ?? this.takeoverPollMs,
+            pollIntervalMs:
+              options.pollIntervalMs ??
+              (err.retryAfterMs != null
+                ? Math.min(err.retryAfterMs, MAX_TAKEOVER_POLL_MS)
+                : this.takeoverPollMs),
             signal: options.signal,
           });
           continue;
@@ -590,7 +609,10 @@ export class Desktop {
    */
   async waitForAgentControl(options = {}) {
     const timeoutMs = options.timeoutMs ?? this.takeoverTimeoutMs;
-    const pollIntervalMs = Math.max(10, options.pollIntervalMs ?? this.takeoverPollMs);
+    const pollIntervalMs = Math.min(
+      MAX_TAKEOVER_POLL_MS,
+      Math.max(10, options.pollIntervalMs ?? this.takeoverPollMs),
+    );
     const deadline = Date.now() + timeoutMs;
 
     while (true) {
@@ -1077,29 +1099,50 @@ export class Desktop {
   }
 
   /**
+   * Drag from (startX, startY) to (x, y) (or along a multi-point path).
+   * Wire schema matches polariscomputer#2584 DesktopAction:
+   * - point-to-point: { type: "drag", start_x, start_y, x, y, button }
+   * - multi-point: { type: "drag", path: [[x0, y0], [x1, y1], ...], button }
+   *
+   * Accepts x/y (preferred) or endX/endY aliases, and path as [x, y][] or { x, y }[].
+   *
    * @param {{
    *   startX?: number,
    *   startY?: number,
+   *   x?: number,
+   *   y?: number,
    *   endX?: number,
    *   endY?: number,
-   *   path?: Array<{ x: number, y: number }>,
+   *   path?: Array<[number, number] | { x: number, y: number }>,
    *   button?: "left" | "right" | "middle",
-   *   steps?: number,
    * } & Parameters<Desktop["batch"]>[1]} options
    */
   drag(options) {
-    const { startX, startY, endX, endY, path, button = "left", steps, ...rest } = options;
+    const { startX, startY, x, y, endX, endY, path, button = "left", ...rest } = options;
     /** @type {any} */
     const action = { type: "drag", button };
-    if (path) {
-      action.path = path;
+    if (path !== undefined) {
+      if (!Array.isArray(path) || path.length < 2) {
+        throw new Error("drag path requires at least 2 points.");
+      }
+      action.path = path.map((pt) =>
+        Array.isArray(pt) ? [Math.trunc(pt[0]), Math.trunc(pt[1])] : [Math.trunc(pt.x), Math.trunc(pt.y)],
+      );
     } else {
-      action.start_x = startX;
-      action.start_y = startY;
-      action.end_x = endX;
-      action.end_y = endY;
+      const targetX = x ?? endX;
+      const targetY = y ?? endY;
+      if (targetX === undefined || targetY === undefined) {
+        throw new Error("drag requires x and y (or endX/endY, or path).");
+      }
+      if (startX !== undefined && startY !== undefined) {
+        action.start_x = Math.trunc(startX);
+        action.start_y = Math.trunc(startY);
+      } else if (startX !== undefined || startY !== undefined) {
+        throw new Error("drag requires startX and startY together.");
+      }
+      action.x = Math.trunc(targetX);
+      action.y = Math.trunc(targetY);
     }
-    if (steps !== undefined) action.steps = steps;
     return this.batch([action], rest);
   }
 
@@ -1215,7 +1258,7 @@ export class Desktop {
       remoteReceipts = r.data;
     }
     if (options.verify) {
-      const v = await this._client.requestJson("POST", `/v1/sandboxes/${this.id}/receipts/verify`, {
+      const v = await this._client.requestJson("GET", `/v1/sandboxes/${this.id}/receipts/verify`, {
         retryOnTransient: true,
       });
       verification = v.data;

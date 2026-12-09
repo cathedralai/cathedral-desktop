@@ -24,18 +24,22 @@ See [examples/claude_10_lines.mjs](./examples/claude_10_lines.mjs):
 import Anthropic from "@anthropic-ai/sdk";
 import { AnthropicComputerAdapter, Desktop } from "@cathedral/computer";
 
-await using desktop = await Desktop.create({ size: "sealed-4x8", maxSpendUsd: 0.25 });
-const [adapter, claude] = [new AnthropicComputerAdapter(desktop), new Anthropic()];
-const messages = [{ role: "user", content: "Open https://example.com in the browser and take a screenshot." }];
-for (let step = 0; step < 8; step++) {
-  const resp = await claude.beta.messages.create({ model: "claude-sonnet-4-5", max_tokens: 1024, tools: [adapter.toolDefinition()], messages, betas: ["computer-use-2025-01-24"] });
-  messages.push({ role: "assistant", content: resp.content });
-  const toolUses = resp.content.filter((b) => b.type === "tool_use");
-  if (!toolUses.length) break;
-  messages.push({ role: "user", content: await adapter.handleTurn(toolUses) });
+const desktop = await Desktop.create({ size: "sealed-4x8", maxSpendUsd: 0.25 });
+try {
+  const [adapter, claude] = [new AnthropicComputerAdapter(desktop), new Anthropic()];
+  const messages = [{ role: "user", content: "Open https://example.com in the browser and take a screenshot." }];
+  for (let step = 0; step < 8; step++) {
+    const resp = await claude.beta.messages.create({ model: "claude-sonnet-4-5", max_tokens: 1024, tools: [adapter.toolDefinition()], messages, betas: ["computer-use-2025-01-24"] });
+    messages.push({ role: "assistant", content: resp.content });
+    const toolUses = resp.content.filter((b) => b.type === "tool_use");
+    if (!toolUses.length) break;
+    messages.push({ role: "user", content: await adapter.handleTurn(toolUses) });
+  }
+  await (await desktop.screenshot()).save("sealed-page.png");
+  console.log("Guest receipts:", (await desktop.receipts({ includeRemote: false })).stepReceiptIds);
+} finally {
+  await desktop.delete();
 }
-await (await desktop.screenshot()).save("sealed-page.png");
-console.log("Guest receipts:", (await desktop.receipts({ includeRemote: false })).stepReceiptIds);
 ```
 
 ## Direct SDK Usage
@@ -51,7 +55,7 @@ try {
   await desktop.type("https://example.com");
   await desktop.key("Return");
   await desktop.scroll({ direction: "down", amount: 3 });
-  await desktop.drag({ startX: 100, startY: 100, endX: 400, endY: 300 });
+  await desktop.drag({ startX: 100, startY: 100, x: 400, y: 300 });
   const res = await desktop.batch(
     [{ type: "click", x: 400, y: 300 }, { type: "type", text: "hello" }],
     { includeScreenshot: true, coordinateSpace: [shot.width, shot.height] },

@@ -119,8 +119,8 @@ export class AnthropicComputerAdapter {
         type: "drag",
         start_x: start[0],
         start_y: start[1],
-        end_x: end[0],
-        end_y: end[1],
+        x: end[0],
+        y: end[1],
         button: "left",
       };
     }
@@ -409,7 +409,11 @@ export class OpenAIComputerAdapter {
     }
     if (kind === "drag") {
       const path = Array.isArray(action.path)
-        ? action.path.map((pt) => ({ x: Number(pt.x), y: Number(pt.y) }))
+        ? action.path.map((pt) =>
+            Array.isArray(pt)
+              ? /** @type {[number, number]} */ ([Number(pt[0]), Number(pt[1])])
+              : /** @type {[number, number]} */ ([Number(pt.x), Number(pt.y)]),
+          )
         : undefined;
       if (!path || path.length < 2) {
         throw new Error("OpenAI drag action requires path with at least 2 points.");

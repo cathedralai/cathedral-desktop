@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import {
   Desktop,
@@ -49,7 +51,16 @@ test("Desktop native mode covers full lifecycle, input helpers, receipts, viewer
     await d.type("hello cathedral", { delayMs: 0 });
     await d.key("Return");
     await d.scroll({ direction: "down", amount: 3 });
+    await d.drag({ startX: 10, startY: 20, x: 300, y: 250 });
     await d.drag({ startX: 10, startY: 20, endX: 300, endY: 250 });
+    await d.drag({ path: [[10, 20], [150, 140], [300, 250]] });
+
+    const dragCalls = mock.state.requests
+      .filter((r) => r.path.endsWith("/desktop/input") && r.body?.actions?.[0]?.type === "drag")
+      .map((r) => r.body.actions[0]);
+    assert.deepEqual(dragCalls[0], { type: "drag", button: "left", start_x: 10, start_y: 20, x: 300, y: 250 });
+    assert.deepEqual(dragCalls[1], { type: "drag", button: "left", start_x: 10, start_y: 20, x: 300, y: 250 });
+    assert.deepEqual(dragCalls[2], { type: "drag", button: "left", path: [[10, 20], [150, 140], [300, 250]] });
 
     const batchRes = await d.batch(
       [
@@ -81,6 +92,11 @@ test("Desktop native mode covers full lifecycle, input helpers, receipts, viewer
     assert.ok(report.stepReceiptIds.length >= 8);
     assert.equal(report.verification?.verified, true);
     assert.equal(report.evidence?.tee, "amd_sev_snp");
+
+    // Verify receipts({ verify: true }) used GET (not POST, which 405s on the live API).
+    const verifyReqs = mock.state.requests.filter((r) => r.path.endsWith("/receipts/verify"));
+    assert.equal(verifyReqs.length, 1);
+    assert.equal(verifyReqs[0].method, "GET");
 
     const del = await d.delete({ pollIntervalMs: 10 });
     assert.equal(del.deleted, true);
@@ -225,6 +241,49 @@ test("Takeover #2595 payload shape and 409 desktop_human_in_control pause/resume
   } finally {
     await mock.close();
   }
+});
+
+test("Takeover wait loop caps 5-minute retry_after_ms to <=2000ms poll interval", async () => {
+  const mock = await startMockServer();
+  try {
+    const d = Desktop.connect("sb-test-001", {
+      apiKey: "cc_test_key",
+      apiBase: mock.baseUrl,
+    });
+
+    await d.takeover({ ttlSeconds: 300 });
+    // Live server (#2595) returns full remaining lease duration (up to 300,000 ms) in retry_after_ms.
+    mock.state.retryAfterMs = 300_000;
+
+    // Human hands back after 80ms; wait loop must NOT sleep 5 minutes in one shot.
+    const t0 = performance.now();
+    const handbackTimer = setTimeout(() => {
+      void d.handback({ leaseId: "lease-human-1" });
+    }, 80);
+
+    try {
+      const res = await d.withTakeoverWait(() => d.click(25, 35), { timeoutMs: 5000 });
+      const elapsedMs = performance.now() - t0;
+      assert.equal(res.ok, true);
+      assert.ok(
+        elapsedMs <= 2500,
+        `Expected handback detection within <=2500ms (2s poll cap), took ${Math.round(elapsedMs)}ms`,
+      );
+    } finally {
+      clearTimeout(handbackTimer);
+    }
+  } finally {
+    await mock.close();
+  }
+});
+
+test("examples/claude_10_lines.mjs avoids await using for Node 20/22 compatibility", () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const examplePath = join(here, "..", "examples", "claude_10_lines.mjs");
+  const source = readFileSync(examplePath, "utf8");
+  assert.ok(!/\bawait\s+using\b/.test(source), "Must not use 'await using' (breaks Node 20 and 22)");
+  assert.ok(source.includes("try {") && source.includes("finally {") && source.includes("desktop.delete()"));
+  execFileSync(process.execPath, ["--check", examplePath], { stdio: "pipe" });
 });
 
 test("Safe failure semantics: DesktopInputUncertainError is NEVER auto-retried (native and exec fallback)", async () => {
