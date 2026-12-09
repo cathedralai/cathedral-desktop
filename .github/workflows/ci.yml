@@ -65,6 +65,7 @@ jobs:
       - name: Desktop image startup lifecycle
         run: |
           bash -n desktop/desktop-up desktop/bootstrap
+          python3 -m py_compile desktop/desktop-tunnel-retry
           python desktop/test_startup.py
       - name: Browser verifier
         run: node tee/web/test-snp-verify.mjs

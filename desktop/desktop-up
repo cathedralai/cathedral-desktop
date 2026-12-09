@@ -241,7 +241,8 @@ if [ "$TUNNEL" = 1 ]; then
     # Image startup (AB#709) runs before the hotel opens the room's egress: the hotel starts the
     # container on a denied network and applies its policy right after. cloudflared exits on its
     # first refused quick-tunnel request, so --foreground retries until DESKTOP_TUNNEL_WAIT seconds
-    # (default 45) have passed, then fails closed as before. The exec path keeps its one try.
+    # (default 45). A miss no longer tears down X11: desktop-tunnel-retry keeps trying while the
+    # supervisor reports local ready for /exec. The non-foreground exec path keeps its one try.
     TUNNEL_DEADLINE=$(( SECONDS + ${DESKTOP_TUNNEL_WAIT:-45} ))
     while :; do
       pkill -x cloudflared 2>/dev/null; : > /run/desktop/cloudflared.log
@@ -263,20 +264,28 @@ if [ "$TUNNEL" = 1 ]; then
     done
   fi
 fi
-URL=""
-if [ -n "$BASE" ]; then
-  # The password rides in the fragment on both pages, so it never reaches the tunnel or the server.
-  # Stock vnc.html (noVNC 1.6.0 in trixie) reads its settings from the fragment before the query.
-  if [ "$SERVER" = kasm ]; then URL="${BASE}/"   # KasmVNC asks for user "cathedral" and the room password
-  elif [ "$WEB" = /opt/desktop/web ]; then URL="${BASE}/#p=${PW}${ROOM:+&room=$ROOM}"
-  else URL="${BASE}/vnc.html#autoconnect=1&resize=scale&password=${PW}"; fi
-  printf '%s\n' "$URL" > /work/desktop-url.txt
-  # The room id comes from DESKTOP_ROOM for image startup; serialize it safely.
-  python3 - "$URL" "$ROOM" "$RES" "$SERVER" <<'JSON' > /work/desktop.json
+write_tunnel_link() {
+  # $1 = base https URL. Password rides in the fragment; never reaches the tunnel.
+  local base="$1" url=""
+  if [ "$SERVER" = kasm ]; then url="${base}/"
+  elif [ "$WEB" = /opt/desktop/web ]; then url="${base}/#p=${PW}${ROOM:+&room=$ROOM}"
+  else url="${base}/vnc.html#autoconnect=1&resize=scale&password=${PW}"; fi
+  printf '%s\n' "$url" > /work/desktop-url.txt
+  python3 - "$url" "$ROOM" "$RES" "$SERVER" <<'JSON' > /work/desktop.json
 import datetime, json, sys
 print(json.dumps(dict(url=sys.argv[1], room=sys.argv[2], display=sys.argv[3], server=sys.argv[4],
                      started_at=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))))
 JSON
+}
+URL=""
+if [ -n "$BASE" ]; then
+  write_tunnel_link "$BASE"
+  URL="$(cat /work/desktop-url.txt)"
+fi
+# Image startup must keep X11 up when the first tunnel try misses egress. Retry in
+# the background; the supervisor stays ready for /exec without a public URL.
+if [ "$FG" = 1 ] && [ "$TUNNEL" = 1 ] && [ -z "$BASE" ]; then
+  launch /usr/local/bin/desktop-tunnel-retry "$PW" "$ROOM" "$RES" "$SERVER" "$WEB"
 fi
 if [ "$FG" = 1 ]; then
   ARGS=()

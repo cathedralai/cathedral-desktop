@@ -113,16 +113,45 @@ class StartupTest(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(process.pid, 0)
 
-    def test_missing_tunnel_url_cannot_report_ready(self):
+    def test_missing_tunnel_url_still_reports_local_ready(self):
+        # Image startup must keep X11 for /exec when the public tunnel is late.
         process = self.child()
-        self.assertEqual(self.run_supervisor([process.pid], ready=lambda: True), 1)
-        self.assertEqual(self.state.read_text(), "failed\n")
+        seen = []
+        real_sleep = time.sleep
+        stop_watch = {"armed": True}
 
-    def test_mismatched_link_files_cannot_report_ready(self):
+        def sleep(seconds):
+            text = self.state.read_text() if self.state.exists() else ""
+            seen.append(text)
+            if stop_watch["armed"] and text == "ready\n":
+                stop_watch["armed"] = False  # shutdown's grace sleeps must not raise
+                raise supervisor.Stopped()
+            real_sleep(0.001)
+
+        with patch.object(supervisor.time, "sleep", side_effect=sleep):
+            self.assertEqual(self.run_supervisor([process.pid], ready=lambda: True), 0)
+        self.assertIn("ready\n", seen)
+        self.assertEqual(self.state.read_text(), "stopped\n")
+
+    def test_mismatched_link_files_still_report_local_ready(self):
         process = self.child()
         self.link()
         (self.work / "desktop-url.txt").write_text("stale")
-        self.assertEqual(self.run_supervisor([process.pid], ready=lambda: True), 1)
+        seen = []
+        real_sleep = time.sleep
+        stop_watch = {"armed": True}
+
+        def sleep(seconds):
+            text = self.state.read_text() if self.state.exists() else ""
+            seen.append(text)
+            if stop_watch["armed"] and text == "ready\n":
+                stop_watch["armed"] = False
+                raise supervisor.Stopped()
+            real_sleep(0.001)
+
+        with patch.object(supervisor.time, "sleep", side_effect=sleep):
+            self.assertEqual(self.run_supervisor([process.pid], ready=lambda: True), 0)
+        self.assertIn("ready\n", seen)
 
     def test_exited_child_is_not_live_even_when_a_zombie(self):
         process = self.child("pass")

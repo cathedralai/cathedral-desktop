@@ -52,20 +52,15 @@ test "$(timeout 15 docker wait "$name")" = 1
 assert_failed "$name"
 echo 'Local startup and service-exit check passed'
 
-# The declared CMD must fail closed when no tunnel can be issued.
+# Image CMD with no egress: local X11 must stay up for /exec; do not tear down the room.
 name="desktop-no-tunnel-$RANDOM"
 NAMES+=("$name")
 "${RUN[@]}" --name "$name" "$IMAGE" >/dev/null
-test "$(timeout 90 docker wait "$name")" = 1
-assert_failed "$name"
-echo 'Offline tunnel refusal check passed'
-
-# The current service overrides CMD and still starts the desktop through exec.
-name="desktop-legacy-$RANDOM"
-NAMES+=("$name")
-"${RUN[@]}" --name "$name" "$IMAGE" sleep infinity >/dev/null
-timeout 60 docker exec "$name" desktop-up >/dev/null
 wait_ready "$name"
 docker exec "$name" xdpyinfo -display :1 >/dev/null
+docker exec "$name" pgrep -x "$VNC_PROC" >/dev/null
 test "$(docker inspect "$name" --format '{{.State.Running}}')" = true
+test "$(docker exec "$name" cat /run/desktop/state)" = ready
+echo 'Offline image-start keeps local desktop ready'
+
 echo "Desktop image smoke checks passed ($SERVER under $RUNTIME)"

@@ -1,5 +1,12 @@
 #!/usr/bin/python3
-"""Own desktop-up's children after exec; publish local readiness, then watch exits."""
+"""Own desktop-up's children after exec; publish local readiness, then watch exits.
+
+Image startup (AB#709) runs desktop-up --tunnel --foreground as pid 1. The hotel
+may still be opening egress when cloudflared first runs, so a missing public
+tunnel URL must not tear down X11 / VNC / websockify: /exec and agent steps need
+the display even while the tunnel is still pending. Fail closed only when a
+desktop child exits or local services never become ready.
+"""
 import argparse
 import http.client
 import json
@@ -102,19 +109,24 @@ def supervise(pids, work, state, tunnel, *, ready=local_ready, startup_timeout=1
         while True:
             if not pids or not all(alive(pid) for pid in pids):
                 raise RuntimeError("desktop process exited before readiness")
-            if tunnel and not has_link(work):
-                # desktop-up has already bounded the wait for a tunnel URL.
-                raise RuntimeError("desktop tunnel did not provide a link")
             if ready():
                 break
             if time.monotonic() >= deadline:
                 raise RuntimeError("desktop local services did not become ready")
             time.sleep(interval)
         state.write_text("ready\n")
-        print("desktop local services ready", flush=True)
+        if tunnel and not has_link(work):
+            # Tunnel is still pending (egress may open late). Keep X11 alive for /exec.
+            print("desktop local services ready (tunnel pending)", flush=True)
+        else:
+            print("desktop local services ready", flush=True)
+        saw_link = has_link(work)
         while True:
             if not all(alive(pid) for pid in pids):
                 raise RuntimeError("desktop process exited")
+            if tunnel and not saw_link and has_link(work):
+                print("desktop tunnel link ready", flush=True)
+                saw_link = True
             time.sleep(interval)
     except Stopped:
         state.write_text("stopped\n")
