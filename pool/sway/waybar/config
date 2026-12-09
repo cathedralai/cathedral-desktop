@@ -3,12 +3,22 @@
   "position": "top",
   "height": 26,
   "spacing": 0,
-  "modules-left": ["sway/workspaces"],
+  "modules-left": ["sway/workspaces", "custom/browser", "custom/terminal"],
   "modules-center": ["clock"],
   "sway/workspaces": {
     "disable-scroll": true,
     "all-outputs": true,
     "format": "{name}"
+  },
+  "custom/browser": {
+    "format": "Browser",
+    "tooltip": false,
+    "on-click": "chromium --no-sandbox --ozone-platform=wayland --disable-dev-shm-usage --no-first-run --password-store=basic ${DESKTOP_CHROMIUM_USER_DATA_DIR:+--user-data-dir=\"$DESKTOP_CHROMIUM_USER_DATA_DIR\"} &"
+  },
+  "custom/terminal": {
+    "format": "Terminal",
+    "tooltip": false,
+    "on-click": "foot &"
   },
   "clock": {
     "format": "{:%A %H:%M}",

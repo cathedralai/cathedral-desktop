@@ -73,6 +73,7 @@ jobs:
           bash -n pool/test-image.sh pool/sway/test-image.sh
           python -m py_compile pool/sway/desktop-supervisor
           python pool/test_pool_image.py
+          python pool/sway/test_sway_config.py
       - name: Chip-check launch script
         run: python tee/rootfs/test_launch_chip_box.py
       - name: Browser verifier
