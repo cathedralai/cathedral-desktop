@@ -1,2 +1,0 @@
-[console_scripts]
-cathedral-computer-mcp = cathedral_computer.mcp_server:main

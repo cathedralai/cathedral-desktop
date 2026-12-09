@@ -8,3 +8,4 @@ tee/web/core/
 tee/web/vendor/
 tee/web/fixtures/
 tee-rebuild/
+*.egg-info/
