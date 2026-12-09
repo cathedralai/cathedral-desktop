@@ -26,6 +26,7 @@ import {
 
 const SANDBOX_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SIZE_RE = /^sealed-(\d+)x(\d+)$/;
+const MIN_TAKEOVER_POLL_MS = 200;
 const MAX_TAKEOVER_POLL_MS = 2000;
 const INSPECT_CUSTOM = Symbol.for("nodejs.util.inspect.custom");
 
@@ -147,19 +148,28 @@ export const X11_EXEC_FALLBACK_HELPER = [
   "                if act.get('x') is not None and act.get('y') is not None:",
   "                    run_xdo(['mousemove', '--sync', str(sx(act['x'])), str(sy(act['y']))], env)",
   "                d = act.get('direction')",
-  "                amt = abs(int(act.get('amount') or 3))",
-  "                if not d:",
+  "                if d:",
+  "                    amt = max(1, min(50, abs(int(act.get('amount') or 3))))",
+  "                    btn = {'up': '4', 'down': '5', 'left': '6', 'right': '7'}[d]",
+  "                    run_xdo(['click', '--repeat', str(amt), btn], env)",
+  "                else:",
   "                    dy, dx = int(act.get('delta_y') or 0), int(act.get('delta_x') or 0)",
-  "                    if dy != 0: d, amt = ('down' if dy > 0 else 'up'), max(1, abs(dy))",
-  "                    elif dx != 0: d, amt = ('right' if dx > 0 else 'left'), max(1, abs(dx))",
-  "                    else: d = 'down'",
-  "                btn = {'up': '4', 'down': '5', 'left': '6', 'right': '7'}[d]",
-  "                run_xdo(['click', '--repeat', str(amt), btn], env)",
+  "                    if dy != 0:",
+  "                        amt_y = max(1, min(50, (abs(dy) + 99) // 100))",
+  "                        run_xdo(['click', '--repeat', str(amt_y), '5' if dy > 0 else '4'], env)",
+  "                    if dx != 0:",
+  "                        amt_x = max(1, min(50, (abs(dx) + 99) // 100))",
+  "                        run_xdo(['click', '--repeat', str(amt_x), '7' if dx > 0 else '6'], env)",
+  "                    if dy == 0 and dx == 0:",
+  "                        run_xdo(['click', '--repeat', '3', '5'], env)",
   "            elif t == 'type':",
   "                run_xdo(['type', '--delay', str(int(act.get('delay_ms', 12))), '--', str(act['text'])], env)",
   "            elif t == 'key':",
-  "                keys = act.get('keys') or [act['key']]",
-  "                for k in keys: run_xdo(['key', '--', map_key(k)], env)",
+  "                if act.get('keys'):",
+  "                    chord = map_key('+'.join(str(k) for k in act['keys']))",
+  "                else:",
+  "                    chord = map_key(act['key'])",
+  "                run_xdo(['key', '--', chord], env)",
   "            elif t == 'hold_key':",
   "                k = map_key(act['key'])",
   "                run_xdo(['keydown', '--', k], env)",
@@ -180,6 +190,42 @@ export const X11_EXEC_FALLBACK_HELPER = [
   "        print(json.dumps({'ok': False, 'error': 'desktop_input_failed', 'message': str(exc), 'actions_executed': done, 'input_sent': True, 'backend': 'x11-exec'}))",
   "main()",
 ].join("\n");
+
+const INT_ACTION_FIELDS = [
+  "x",
+  "y",
+  "start_x",
+  "start_y",
+  "delta_x",
+  "delta_y",
+  "amount",
+  "delay_ms",
+  "duration_ms",
+];
+
+/**
+ * Ensure coordinate and integer fields sent to native /desktop/input are rounded integers
+ * so Pydantic strict int fields on #2584 never reject float coordinates with 422.
+ * @param {import("./models.d.ts").DesktopAction} action
+ * @returns {import("./models.d.ts").DesktopAction}
+ */
+function normalizeAction(action) {
+  /** @type {Record<string, any>} */
+  const out = { ...action };
+  for (const field of INT_ACTION_FIELDS) {
+    if (typeof out[field] === "number" && Number.isFinite(out[field])) {
+      out[field] = Math.round(out[field]);
+    }
+  }
+  if (Array.isArray(out.path)) {
+    out.path = out.path.map((pt) =>
+      Array.isArray(pt)
+        ? [Math.round(Number(pt[0])), Math.round(Number(pt[1]))]
+        : [Math.round(Number(pt.x)), Math.round(Number(pt.y))],
+    );
+  }
+  return /** @type {import("./models.d.ts").DesktopAction} */ (out);
+}
 
 /**
  * @param {string} sandboxId
@@ -587,7 +633,7 @@ export class Desktop {
             pollIntervalMs:
               options.pollIntervalMs ??
               (err.retryAfterMs != null
-                ? Math.min(err.retryAfterMs, MAX_TAKEOVER_POLL_MS)
+                ? Math.min(MAX_TAKEOVER_POLL_MS, Math.max(MIN_TAKEOVER_POLL_MS, err.retryAfterMs))
                 : this.takeoverPollMs),
             signal: options.signal,
           });
@@ -611,7 +657,7 @@ export class Desktop {
     const timeoutMs = options.timeoutMs ?? this.takeoverTimeoutMs;
     const pollIntervalMs = Math.min(
       MAX_TAKEOVER_POLL_MS,
-      Math.max(10, options.pollIntervalMs ?? this.takeoverPollMs),
+      Math.max(MIN_TAKEOVER_POLL_MS, options.pollIntervalMs ?? this.takeoverPollMs),
     );
     const deadline = Date.now() + timeoutMs;
 
@@ -914,17 +960,18 @@ export class Desktop {
     if (!Array.isArray(actions) || actions.length === 0) {
       throw new Error("batch(actions) requires a non-empty array of actions.");
     }
+    const normalizedActions = actions.map(normalizeAction);
     const coordSpace = options.coordinateSpace
       ? Array.isArray(options.coordinateSpace)
-        ? { width: options.coordinateSpace[0], height: options.coordinateSpace[1] }
-        : options.coordinateSpace
+        ? { width: Math.round(options.coordinateSpace[0]), height: Math.round(options.coordinateSpace[1]) }
+        : { width: Math.round(options.coordinateSpace.width), height: Math.round(options.coordinateSpace.height) }
       : undefined;
 
     const execOnce = async () => {
       const t0 = performance.now();
       /** @type {Record<string, any>} */
       const payload = {
-        actions,
+        actions: normalizedActions,
         include_screenshot: Boolean(options.includeScreenshot),
         screenshot_format: options.screenshotFormat ?? "png",
         screenshot_quality: options.screenshotQuality ?? 80,
@@ -1126,7 +1173,7 @@ export class Desktop {
         throw new Error("drag path requires at least 2 points.");
       }
       action.path = path.map((pt) =>
-        Array.isArray(pt) ? [Math.trunc(pt[0]), Math.trunc(pt[1])] : [Math.trunc(pt.x), Math.trunc(pt.y)],
+        Array.isArray(pt) ? [Math.round(pt[0]), Math.round(pt[1])] : [Math.round(pt.x), Math.round(pt.y)],
       );
     } else {
       const targetX = x ?? endX;
@@ -1135,13 +1182,13 @@ export class Desktop {
         throw new Error("drag requires x and y (or endX/endY, or path).");
       }
       if (startX !== undefined && startY !== undefined) {
-        action.start_x = Math.trunc(startX);
-        action.start_y = Math.trunc(startY);
+        action.start_x = Math.round(startX);
+        action.start_y = Math.round(startY);
       } else if (startX !== undefined || startY !== undefined) {
         throw new Error("drag requires startX and startY together.");
       }
-      action.x = Math.trunc(targetX);
-      action.y = Math.trunc(targetY);
+      action.x = Math.round(targetX);
+      action.y = Math.round(targetY);
     }
     return this.batch([action], rest);
   }

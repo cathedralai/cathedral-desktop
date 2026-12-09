@@ -279,10 +279,20 @@ export async function startMockServer() {
             return;
           }
         }
+        for (const coordKey of ["x", "y", "start_x", "start_y"]) {
+          if (act[coordKey] !== undefined && !Number.isInteger(act[coordKey])) {
+            sendJson(422, { detail: { error: "validation_error", message: `${coordKey} must be an integer` } });
+            return;
+          }
+        }
         if (act.type === "drag") {
           if (act.path !== undefined) {
-            if (!Array.isArray(act.path) || act.path.length < 2 || !act.path.every((pt) => Array.isArray(pt) && pt.length === 2)) {
-              sendJson(422, { detail: { error: "validation_error", message: "drag path must be list of [x, y] tuples" } });
+            if (
+              !Array.isArray(act.path) ||
+              act.path.length < 2 ||
+              !act.path.every((pt) => Array.isArray(pt) && pt.length === 2 && Number.isInteger(pt[0]) && Number.isInteger(pt[1]))
+            ) {
+              sendJson(422, { detail: { error: "validation_error", message: "drag path must be list of integer [x, y] tuples" } });
               return;
             }
           } else if (act.x === undefined || act.y === undefined) {

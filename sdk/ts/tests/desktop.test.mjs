@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -13,6 +13,7 @@ import {
   TRUST_NOTICE_RECEIPTS,
   TRUST_NOTICE_VIEWER_PORT,
   TRUST_NOTICE_VIEWER_TUNNEL,
+  X11_EXEC_FALLBACK_HELPER,
 } from "../src/index.mjs";
 import { startMockServer, TINY_PNG } from "./mock_server.mjs";
 
@@ -211,7 +212,7 @@ test("Takeover #2595 payload shape and 409 desktop_human_in_control pause/resume
 
     try {
       const resumed = await d.withTakeoverWait(() => d.click(40, 50), {
-        pollIntervalMs: 20,
+        pollIntervalMs: 200,
         timeoutMs: 2000,
         onHumanInControl: () => {
           pauseNotified += 1;
@@ -284,6 +285,118 @@ test("examples/claude_10_lines.mjs avoids await using for Node 20/22 compatibili
   assert.ok(!/\bawait\s+using\b/.test(source), "Must not use 'await using' (breaks Node 20 and 22)");
   assert.ok(source.includes("try {") && source.includes("finally {") && source.includes("desktop.delete()"));
   execFileSync(process.execPath, ["--check", examplePath], { stdio: "pipe" });
+});
+
+test("X11_EXEC_FALLBACK_HELPER sends +-joined key chords and converts pixel delta scroll on both axes", () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "cathedral-xdo-stub-"));
+  const logFile = join(tmpDir, "xdotool.log");
+  const stubPath = join(tmpDir, "xdotool");
+  try {
+    writeFileSync(
+      stubPath,
+      [
+        "#!/usr/bin/env python3",
+        "import json, os, sys",
+        "args = sys.argv[1:]",
+        "with open(os.environ['XDO_LOG'], 'a') as f:",
+        "    f.write(json.dumps(args) + '\\n')",
+        "if args == ['getdisplaygeometry']:",
+        "    print('1280 800')",
+        "elif args[:1] == ['getmouselocation']:",
+        "    print('X=10\\nY=20\\nSCREEN=0\\nWINDOW=1')",
+      ].join("\n"),
+      "utf8",
+    );
+    chmodSync(stubPath, 0o755);
+
+    const payload = {
+      op: "input",
+      actions: [
+        { type: "key", keys: ["CTRL", "L"] },
+        { type: "key", key: "alt+tab" },
+        { type: "scroll", delta_y: 300, delta_x: -150 },
+        { type: "scroll", direction: "up", amount: 999 },
+      ],
+    };
+    const stdout = execFileSync("python3", ["-c", X11_EXEC_FALLBACK_HELPER], {
+      input: JSON.stringify(payload),
+      encoding: "utf8",
+      env: { ...process.env, PATH: `${tmpDir}:${process.env.PATH ?? ""}`, XDO_LOG: logFile },
+    });
+    const doc = JSON.parse(stdout);
+    assert.equal(doc.ok, true);
+    assert.equal(doc.actions_executed, 4);
+
+    const calls = readFileSync(logFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((args) => args[0] !== "getdisplaygeometry" && args[0] !== "getmouselocation");
+
+    assert.deepEqual(calls, [
+      ["key", "--", "Control_L+L"],
+      ["key", "--", "Alt_L+Tab"],
+      ["click", "--repeat", "3", "5"],
+      ["click", "--repeat", "2", "6"],
+      ["click", "--repeat", "50", "4"],
+    ]);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Takeover wait loop enforces >=200ms poll floor when retry_after_ms is 0", async () => {
+  const mock = await startMockServer();
+  try {
+    const d = Desktop.connect("sb-test-001", {
+      apiKey: "cc_test_key",
+      apiBase: mock.baseUrl,
+      takeoverPollMs: 0,
+    });
+    await d.takeover({ ttlSeconds: 60 });
+    mock.state.retryAfterMs = 0;
+
+    // Release control after 250ms; with a >=200ms floor we expect at most 2-3 control polls, never a tight spin.
+    const handbackTimer = setTimeout(() => {
+      void d.handback({ leaseId: "lease-human-1" });
+    }, 250);
+    const t0 = performance.now();
+    try {
+      const res = await d.withTakeoverWait(() => d.click(10, 10), { timeoutMs: 3000 });
+      const elapsedMs = performance.now() - t0;
+      assert.equal(res.ok, true);
+      const controlPolls = mock.state.requests.filter((r) => r.path.endsWith("/desktop/control"));
+      assert.ok(controlPolls.length >= 2 && controlPolls.length <= 4, `Expected 2..4 polls, got ${controlPolls.length}`);
+      assert.ok(elapsedMs >= 200, `Expected elapsed >=200ms poll floor, got ${Math.round(elapsedMs)}ms`);
+    } finally {
+      clearTimeout(handbackTimer);
+    }
+  } finally {
+    await mock.close();
+  }
+});
+
+test("Native /desktop/input integer-rounds float coordinates before sending", async () => {
+  const mock = await startMockServer();
+  try {
+    const d = Desktop.connect("sb-test-001", { apiKey: "cc_test_key", apiBase: mock.baseUrl });
+    await d.click(100.6, 200.4);
+    await d.move(50.5, 60.2);
+    await d.drag({ startX: 10.4, startY: 20.6, x: 300.7, y: 250.2 });
+    await d.batch([{ type: "click", x: 12.9, y: 34.1 }]);
+
+    const sentActions = mock.state.requests
+      .filter((r) => r.path.endsWith("/desktop/input"))
+      .map((r) => r.body.actions[0]);
+    assert.deepEqual(sentActions, [
+      { type: "click", button: "left", x: 101, y: 200 },
+      { type: "move", x: 51, y: 60 },
+      { type: "drag", button: "left", start_x: 10, start_y: 21, x: 301, y: 250 },
+      { type: "click", x: 13, y: 34 },
+    ]);
+  } finally {
+    await mock.close();
+  }
 });
 
 test("Safe failure semantics: DesktopInputUncertainError is NEVER auto-retried (native and exec fallback)", async () => {
