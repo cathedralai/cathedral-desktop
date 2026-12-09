@@ -38,8 +38,51 @@ VNC_HOST = "127.0.0.1"
 VNC_PORT = int(os.environ.get("DESKTOP_VNC_PORT", "5900"))
 WS_PORT = int(os.environ.get("DESKTOP_WS_PORT", "6080"))
 READY_TIMEOUT = float(os.environ.get("DESKTOP_READY_TIMEOUT", "30"))
+PERSIST_PROFILE_ENV = "DESKTOP_PERSIST_PROFILE"
+CHROMIUM_USER_DATA_DIR_ENV = "DESKTOP_CHROMIUM_USER_DATA_DIR"
+CHROMIUM_PROFILE_DIR = "/work/.config/chromium"
+CHROMIUM_SINGLETON_FILES = ("SingletonLock", "SingletonCookie", "SingletonSocket")
 STOP_GRACE = 3.0
 POLL = 0.02
+
+
+def persist_profile_enabled(environ=None):
+    """Default-off switch: persist Chromium profile under /work/.config/chromium only when =1."""
+    env = os.environ if environ is None else environ
+    return env.get(PERSIST_PROFILE_ENV, "").strip() == "1"
+
+
+def prepare_chromium_profile(profile_dir=CHROMIUM_PROFILE_DIR, uid=UID, gid=GID, chown=os.chown):
+    """Ensure the persisted Chromium profile directory exists, is owned by uid 10001,
+    and has no stale Chromium singleton lockfiles left over from a previous container/snapshot.
+    """
+    parent = os.path.dirname(profile_dir)
+    if parent:
+        os.makedirs(parent, mode=0o755, exist_ok=True)
+        if chown is not None:
+            chown(parent, uid, gid)
+    os.makedirs(profile_dir, mode=0o700, exist_ok=True)
+    if chown is not None:
+        chown(profile_dir, uid, gid)
+    removed = []
+    for name in CHROMIUM_SINGLETON_FILES:
+        path = os.path.join(profile_dir, name)
+        try:
+            os.unlink(path)
+            removed.append(name)
+        except FileNotFoundError:
+            pass
+    return removed
+
+
+def chromium_extra_env(environ=None, profile_dir=CHROMIUM_PROFILE_DIR):
+    """Return extra Sway environment variables for Chromium profile persistence (empty when off)."""
+    if not persist_profile_enabled(environ):
+        return {}
+    return {
+        PERSIST_PROFILE_ENV: "1",
+        CHROMIUM_USER_DATA_DIR_ENV: profile_dir,
+    }
 
 
 class Stop(Exception):
@@ -224,10 +267,23 @@ def main():
     children = {}
     try:
         try:
+            sway_env = {
+                "WLR_BACKENDS": "headless",
+                "WLR_RENDERER": "pixman",
+                "WLR_LIBINPUT_NO_DEVICES": "1",
+            }
+            if persist_profile_enabled():
+                removed = prepare_chromium_profile()
+                sway_env.update(chromium_extra_env())
+                if removed:
+                    log(f"persisted Chromium profile ready at {CHROMIUM_PROFILE_DIR} "
+                        f"(cleaned stale: {', '.join(removed)})")
+                else:
+                    log(f"persisted Chromium profile ready at {CHROMIUM_PROFILE_DIR}")
             children["sway"] = spawn(
                 ["dbus-run-session", "--", "sway"],
                 "sway.log",
-                {"WLR_BACKENDS": "headless", "WLR_RENDERER": "pixman", "WLR_LIBINPUT_NO_DEVICES": "1"},
+                sway_env,
             )
             mark("sway_spawned")
             display = wait_until(wayland_socket, children, "the Wayland socket")

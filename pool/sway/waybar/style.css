@@ -4,6 +4,8 @@ window#waybar.top { background: #1a1b26; color: #a9b1d6; }
 #workspaces button { padding: 0 7px; color: #565f89; background: transparent; }
 #workspaces button.focused { color: #c0caf5; }
 #workspaces button:hover { background: #24283b; box-shadow: none; }
+#custom-browser, #custom-terminal { padding: 0 10px; margin-left: 4px; color: #c0caf5; background: #24283b; border-radius: 4px; }
+#custom-browser:hover, #custom-terminal:hover { background: #414868; color: #7aa2f7; }
 #clock { color: #c0caf5; }
 #cpu, #memory { padding: 0 10px; color: #a9b1d6; }
 
