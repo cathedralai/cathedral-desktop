@@ -171,6 +171,32 @@ jobs:
         working-directory: agent
         run: python -m unittest -v tests.test_cathedral_computer_use
 
+  sdk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install SDK and test runner
+        run: pip install -e sdk/ pytest
+      - name: SDK, adapter, and MCP server tests
+        run: PYTHONPATH=sdk/src:sdk/tests pytest -v sdk/tests
+      - name: SDK README wording guard
+        run: |
+          python - <<'PY'
+          import sys
+          sys.path.insert(0, "tee")
+          import test_wording as tw
+          text = open("sdk/README.md", encoding="utf-8").read()
+          hits = tw.find_violations("sdk/README.md", text, [], {})
+          assert hits == [], f"Wording violations in sdk/README.md: {hits}"
+          print("sdk/README.md wording guard: PASS")
+          PY
+
   # Builds an unpublished desktop image and starts it with each display server (tigervnc is the default,
   # x11vnc the fallback, kasm opt in), under Docker's runtime and under gVisor (what sealed rooms run
   # under): the supervised image CMD (test-image.sh) and the exec path with input, screenshots, step,
