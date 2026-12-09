@@ -3,7 +3,7 @@
 import anthropic
 from cathedral_computer import AnthropicComputerAdapter, Desktop
 
-with Desktop.create(size="sealed-4x8", keep_alive=True, max_spend_usd=0.25) as desktop:
+with Desktop.create(size="sealed-4x8", max_spend_usd=0.25) as desktop:
     adapter, claude = AnthropicComputerAdapter(desktop), anthropic.Anthropic()
     messages = [{"role": "user", "content": "Open https://example.com in the browser and take a screenshot."}]
     for _ in range(8):

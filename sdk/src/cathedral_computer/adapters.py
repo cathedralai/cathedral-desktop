@@ -10,7 +10,7 @@ import math
 from typing import Any, Callable, Literal
 
 from .desktop import Desktop
-from .errors import DesktopInputUncertainError
+from .errors import CathedralError, DesktopInputUncertainError
 from .models import Screenshot
 
 AnthropicToolVersion = Literal[
@@ -233,9 +233,20 @@ class AnthropicComputerAdapter:
                     if act is not None:
                         actions.append(act)
             if not actions:
-                shot = self.desktop.screenshot(
-                    format=self.format, quality=self.quality, scale=self.scale
-                )
+                try:
+                    shot = self.desktop.screenshot(
+                        format=self.format, quality=self.quality, scale=self.scale
+                    )
+                except CathedralError as exc:
+                    return [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": tu_id,
+                            "is_error": True,
+                            "content": [{"type": "text", "text": f"Desktop screenshot error: {exc}"}],
+                        }
+                        for tu_id, _, _ in parsed
+                    ]
                 return [
                     {
                         "type": "tool_result",
@@ -244,15 +255,44 @@ class AnthropicComputerAdapter:
                     }
                     for tu_id, _, _ in parsed
                 ]
-            res = self.desktop.batch(
-                actions,
-                coordinate_space=self.display_size,
-                include_screenshot=True,
-                settle_ms=self.settle_ms,
-                screenshot_format=self.format,
-                screenshot_quality=self.quality,
-                screenshot_scale=self.scale,
-            )
+            try:
+                res = self.desktop.batch(
+                    actions,
+                    coordinate_space=self.display_size,
+                    include_screenshot=True,
+                    settle_ms=self.settle_ms,
+                    screenshot_format=self.format,
+                    screenshot_quality=self.quality,
+                    screenshot_scale=self.scale,
+                )
+            except DesktopInputUncertainError as exc:
+                return [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": tu_id,
+                        "is_error": True,
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": (
+                                    f"Desktop action outcome uncertain (input may already have been sent, "
+                                    f"not retried): {exc}. Take a screenshot to inspect state before acting again."
+                                ),
+                            }
+                        ],
+                    }
+                    for tu_id, _, _ in parsed
+                ]
+            except CathedralError as exc:
+                return [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": tu_id,
+                        "is_error": True,
+                        "content": [{"type": "text", "text": f"Desktop action error: {exc}"}],
+                    }
+                    for tu_id, _, _ in parsed
+                ]
             results: list[dict[str, Any]] = []
             for idx, (tu_id, name, _) in enumerate(parsed):
                 is_last = idx == len(parsed) - 1

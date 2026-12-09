@@ -41,7 +41,7 @@ def run_one_room(
     run_idx: int,
     *,
     size: str,
-    keep_alive: bool,
+    keep_alive: bool | None,
     max_spend_usd: float,
     transport: str,
     api_key: str | None = None,
@@ -159,7 +159,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--n", type=int, default=3, help="Number of rooms to create, drive (5 steps), and delete")
     ap.add_argument("--size", default="sealed-4x8")
-    ap.add_argument("--keep-alive", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--keep-alive", action=argparse.BooleanOptionalAction, default=None)
     ap.add_argument("--max-spend-usd", type=float, default=0.10)
     ap.add_argument("--transport", choices=("auto", "native", "exec"), default="auto")
     ap.add_argument("--local-sim", action="store_true", help="Run against local loopback mock Cathedral server")

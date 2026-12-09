@@ -26,9 +26,12 @@ from cathedral_computer import (
     Desktop,
     DesktopAuthError,
     DesktopInputUncertainError,
+    DesktopNotReadyError,
     DesktopSoldOutError,
 )
 from cathedral_computer.desktop import _EXEC_FALLBACK_HELPER
+
+TEST_SANDBOX_ID = "00000000-0000-4000-8000-000000000001"
 
 
 def make_tiny_png(width: int = 16, height: int = 10) -> bytes:
@@ -50,6 +53,7 @@ class MockCathedralState:
         self.native_enabled = native_enabled
         self.ports_enabled = ports_enabled
         self.fail_input_partial = False
+        self.fail_template_start = False
         self.sold_out = False
         self.requests: list[dict[str, Any]] = []
         self.poll_count = 0
@@ -94,14 +98,16 @@ def start_mock_server(state: MockCathedralState) -> tuple[ThreadingHTTPServer, s
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             self._record()
-            if parsed.path == "/v1/sandboxes/sb-1":
+            if parsed.path == f"/v1/sandboxes/{TEST_SANDBOX_ID}":
                 state.poll_count += 1
-                if state.poll_count == 1:
-                    self._send(200, json.dumps({"id": "sb-1", "state": "running", "template_start": "starting", "retry_after_s": 0}).encode())
+                if state.fail_template_start:
+                    self._send(200, json.dumps({"id": TEST_SANDBOX_ID, "state": "running", "template_start": {"state": "failed"}, "retry_after_s": 0}).encode())
+                elif state.poll_count == 1:
+                    self._send(200, json.dumps({"id": TEST_SANDBOX_ID, "state": "running", "template_start": {"state": "starting"}, "retry_after_s": 0}).encode())
                 else:
-                    self._send(200, json.dumps({"id": "sb-1", "state": "running", "template_start": "ready", "create_receipt_id": "rcpt-create"}).encode())
+                    self._send(200, json.dumps({"id": TEST_SANDBOX_ID, "state": "running", "template_start": {"state": "started"}, "create_receipt_id": "rcpt-create"}).encode())
                 return
-            if parsed.path == "/v1/sandboxes/sb-1/desktop/screenshot":
+            if parsed.path == f"/v1/sandboxes/{TEST_SANDBOX_ID}/desktop/screenshot":
                 if not state.native_enabled:
                     self._send(503, json.dumps({"detail": {"error": "desktop_control_not_enabled", "input_sent": False, "message": "disabled"}}).encode())
                     return
@@ -125,10 +131,10 @@ def start_mock_server(state: MockCathedralState) -> tuple[ThreadingHTTPServer, s
                     },
                 )
                 return
-            if parsed.path == "/v1/sandboxes/sb-1/receipts":
+            if parsed.path == f"/v1/sandboxes/{TEST_SANDBOX_ID}/receipts":
                 self._send(200, json.dumps({"receipts": [{"n": 1, "event": "create"}]}).encode())
                 return
-            if parsed.path == "/v1/sandboxes/sb-1/receipts/verify":
+            if parsed.path == f"/v1/sandboxes/{TEST_SANDBOX_ID}/receipts/verify":
                 self._send(200, json.dumps({"ok": True, "verified_count": state.receipt_seq + 1}).encode())
                 return
             self._send(404, json.dumps({"error": "not_found"}).encode())
@@ -141,9 +147,9 @@ def start_mock_server(state: MockCathedralState) -> tuple[ThreadingHTTPServer, s
                 if state.sold_out:
                     self._send(503, json.dumps({"detail": {"error": "sealed_pool_sold_out", "sold_out": True, "message": "sold out"}}).encode())
                     return
-                self._send(202, json.dumps({"id": "sb-1", "state": "creating", "retry_after_s": 0}).encode())
+                self._send(202, json.dumps({"id": TEST_SANDBOX_ID, "state": "creating", "retry_after_s": 0}).encode())
                 return
-            if parsed.path == "/v1/sandboxes/sb-1/desktop/input":
+            if parsed.path == f"/v1/sandboxes/{TEST_SANDBOX_ID}/desktop/input":
                 if not state.native_enabled:
                     self._send(503, json.dumps({"detail": {"error": "desktop_control_not_enabled", "input_sent": False, "message": "disabled"}}).encode())
                     return
@@ -173,7 +179,7 @@ def start_mock_server(state: MockCathedralState) -> tuple[ThreadingHTTPServer, s
                     }
                 self._send(200, json.dumps(resp).encode())
                 return
-            if parsed.path == "/v1/sandboxes/sb-1/exec":
+            if parsed.path == f"/v1/sandboxes/{TEST_SANDBOX_ID}/exec":
                 rid, rurl = state.next_receipt()
                 cmd = body.get("command")
                 if cmd == ["cat", "/work/desktop-url.txt"]:
@@ -242,13 +248,13 @@ def start_mock_server(state: MockCathedralState) -> tuple[ThreadingHTTPServer, s
                     "room_receipt_url": rurl,
                 }).encode())
                 return
-            if parsed.path == "/v1/sandboxes/sb-1/ports":
+            if parsed.path == f"/v1/sandboxes/{TEST_SANDBOX_ID}/ports":
                 if not state.ports_enabled:
                     self._send(403, json.dumps({"detail": {"error": "ports_disabled", "message": "off"}}).encode())
                     return
                 self._send(201, json.dumps({
                     "port": 6080,
-                    "url_hint": "https://sb-1-6080.cathedralusercontent.com/",
+                    "url_hint": f"https://6080-{TEST_SANDBOX_ID}.cathedralusercontent.com/",
                     "port_token": "tok_abc",
                     "link_id": "lnk-1",
                     "expires_at": "2026-12-09T10:00:00Z",
@@ -261,7 +267,7 @@ def start_mock_server(state: MockCathedralState) -> tuple[ThreadingHTTPServer, s
             self._record()
             rid, _ = state.next_receipt()
             self._send(200, json.dumps({
-                "id": "sb-1",
+                "id": TEST_SANDBOX_ID,
                 "state": "deleted",
                 "cleanup_state": "confirmed",
                 "delete_receipt_id": rid,
@@ -278,7 +284,8 @@ def test_native_lifecycle_and_receipts():
     srv, base = start_mock_server(state)
     try:
         d = Desktop.create(size="sealed-4x8", keep_alive=True, max_spend_usd=0.25, api_key="test-secret-key", api_base=base)
-        assert d.id == "sb-1"
+        assert d.id == TEST_SANDBOX_ID
+        assert state.poll_count == 2, "must poll while template_start is {state: 'starting'} until {state: 'started'}"
         assert "test-secret-key" not in repr(d)
         assert "test-secret-key" not in repr(d._client)
 
@@ -359,7 +366,7 @@ def test_partial_input_failure_never_auto_retries():
     state.fail_input_partial = True
     srv, base = start_mock_server(state)
     try:
-        d = Desktop.connect("sb-1", api_key="k", api_base=base)
+        d = Desktop.connect(TEST_SANDBOX_ID, api_key="k", api_base=base)
         with pytest.raises(DesktopInputUncertainError) as exc_info:
             d.batch([{"type": "click", "x": 10, "y": 10}, {"type": "type", "text": "hi"}])
         assert exc_info.value.input_sent is True
@@ -367,6 +374,27 @@ def test_partial_input_failure_never_auto_retries():
         # Must NOT have fallen back to /exec after input_sent=True
         exec_calls = [r for r in state.requests if "/exec" in r["path"]]
         assert exec_calls == []
+    finally:
+        srv.shutdown()
+
+
+def test_default_create_omits_keep_alive_and_catches_failed_template_start_and_bad_uuid():
+    state = MockCathedralState(native_enabled=True)
+    srv, base = start_mock_server(state)
+    try:
+        with Desktop.create(api_key="k", api_base=base) as d:
+            assert d.id == TEST_SANDBOX_ID
+        create_req = next(r for r in state.requests if r["method"] == "POST" and r["path"] == "/v1/sandboxes")
+        assert "keep_alive" not in create_req["body"], "default create must omit keep_alive so free-credit/trial accounts do not get 422"
+        assert state.poll_count == 2
+
+        state.fail_template_start = True
+        with pytest.raises(DesktopNotReadyError) as exc_info:
+            Desktop.create(api_key="k", api_base=base)
+        assert exc_info.value.code == "desktop_start_failed"
+
+        with pytest.raises(ValueError, match="Invalid sandbox_id"):
+            Desktop.connect("../billing", api_key="k", api_base=base)
     finally:
         srv.shutdown()
 

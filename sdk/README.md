@@ -28,7 +28,7 @@ Set `CATHEDRAL_API_KEY` (or point `CATHEDRAL_KEY_FILE` to a `chmod 600` key file
 import anthropic
 from cathedral_computer import AnthropicComputerAdapter, Desktop
 
-with Desktop.create(size="sealed-4x8", keep_alive=True, max_spend_usd=0.25) as desktop:
+with Desktop.create(size="sealed-4x8", max_spend_usd=0.25) as desktop:
     adapter, claude = AnthropicComputerAdapter(desktop), anthropic.Anthropic()
     messages = [{"role": "user", "content": "Open https://example.com in the browser and take a screenshot."}]
     for _ in range(8):
@@ -47,7 +47,7 @@ with Desktop.create(size="sealed-4x8", keep_alive=True, max_spend_usd=0.25) as d
 ```python
 from cathedral_computer import Desktop
 
-with Desktop.create(size="sealed-4x8", keep_alive=True, max_spend_usd=0.50) as d:
+with Desktop.create(size="sealed-4x8", max_spend_usd=0.50) as d:
     shot = d.screenshot(format="jpeg", scale=80)
     d.click(512, 64)
     d.type("https://example.com")

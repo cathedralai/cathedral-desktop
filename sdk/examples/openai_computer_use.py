@@ -3,7 +3,7 @@
 from openai import OpenAI
 from cathedral_computer import Desktop, OpenAIComputerAdapter
 
-with Desktop.create(size="sealed-4x8", keep_alive=True, max_spend_usd=0.25) as desktop:
+with Desktop.create(size="sealed-4x8", max_spend_usd=0.25) as desktop:
     adapter, client = OpenAIComputerAdapter(desktop), OpenAI()
     resp = client.responses.create(model="computer-use-preview", tools=[adapter.tool_definition()], input="Open https://example.com and take a screenshot.", truncation="auto")
     for _ in range(8):

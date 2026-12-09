@@ -9,13 +9,22 @@ import urllib.request
 from typing import Any
 
 from cathedral_computer import CathedralHTTPClient, DesktopMCPHandler, build_http_server
-from test_desktop import MockCathedralState, start_mock_server
+from test_desktop import TEST_SANDBOX_ID, MockCathedralState, start_mock_server
 
 
-def _post_mcp(url: str, payload: dict[str, Any], token: str | None = None) -> tuple[int, dict[str, Any]]:
-    headers = {"Content-Type": "application/json"}
+def _post_mcp(
+    url: str,
+    payload: dict[str, Any],
+    token: str | None = None,
+    *,
+    content_type: str = "application/json",
+    origin: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    headers = {"Content-Type": content_type}
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if origin is not None:
+        headers["Origin"] = origin
     req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), method="POST", headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
@@ -58,7 +67,7 @@ def test_mcp_http_full_tool_flow_and_auth_isolation():
         st, r_create = _post_mcp(mcp_url, {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "create", "arguments": {"size": "sealed-4x8"}}}, token="user-A-key")
         assert st == 200
         created = json.loads(r_create["result"]["content"][0]["text"])
-        assert created["desktop_id"] == "sb-1"
+        assert created["desktop_id"] == TEST_SANDBOX_ID
 
         # Isolation check: user B cannot implicitly use user A's active desktop
         st, r_iso = _post_mcp(mcp_url, {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "screenshot", "arguments": {}}}, token="user-B-key")
@@ -90,6 +99,36 @@ def test_mcp_http_full_tool_flow_and_auth_isolation():
             if tool_name == "viewer_url":
                 vmeta = json.loads(resp["result"]["content"][0]["text"])
                 assert "Cloudflare sees the screen" in vmeta["trust_warning"]
+    finally:
+        mcp_srv.shutdown()
+        api_srv.shutdown()
+
+
+def test_mcp_http_rejects_cross_origin_and_non_json_even_with_env_key():
+    api_state = MockCathedralState(native_enabled=True)
+    api_srv, api_base = start_mock_server(api_state)
+    handler = DesktopMCPHandler(
+        api_base=api_base,
+        client_factory=lambda k: CathedralHTTPClient(api_key=k, api_base=api_base),
+    )
+    mcp_srv = build_http_server(handler, host="127.0.0.1", port=0, fallback_api_key="env-key")
+    t = threading.Thread(target=mcp_srv.serve_forever, daemon=True)
+    t.start()
+    mcp_url = f"http://127.0.0.1:{mcp_srv.server_address[1]}/mcp"
+    try:
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "create", "arguments": {}}}
+        st, body = _post_mcp(mcp_url, call, origin="https://evil.example")
+        assert st == 403
+        assert body["error"] == "origin_not_allowed"
+
+        st, body = _post_mcp(mcp_url, call, content_type="text/plain")
+        assert st == 415
+        assert body["error"] == "unsupported_media_type"
+
+        # Local origin + application/json succeeds.
+        st, ok = _post_mcp(mcp_url, {"jsonrpc": "2.0", "id": 2, "method": "initialize"}, origin="http://127.0.0.1:3000")
+        assert st == 200
+        assert "protocolVersion" in ok["result"]
     finally:
         mcp_srv.shutdown()
         api_srv.shutdown()

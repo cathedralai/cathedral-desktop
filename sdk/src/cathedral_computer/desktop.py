@@ -43,6 +43,25 @@ ScrollDirection = Literal["up", "down", "left", "right"]
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _JPEG_MAGIC = b"\xff\xd8"
 _SIZE_RE = re.compile(r"^sealed-(\d+)x(\d+)$")
+_SANDBOX_UUID_RE = re.compile(
+    r"\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
+)
+
+
+def _validate_sandbox_id(sandbox_id: str) -> str:
+    sid = str(sandbox_id or "").strip()
+    if not _SANDBOX_UUID_RE.match(sid):
+        raise ValueError(f"Invalid sandbox_id (expected UUID): {sandbox_id!r}")
+    return sid
+
+
+def _template_start_state(view: dict[str, Any]) -> str:
+    raw = view.get("template_start")
+    if isinstance(raw, dict):
+        return str(raw.get("state") or "")
+    if isinstance(raw, str):
+        return raw
+    return ""
 
 
 def _utc_now() -> str:
@@ -385,7 +404,7 @@ class Desktop:
         desktop_height: int = 800,
         initial_steps: list[StepReceipt] | None = None,
     ) -> None:
-        self.id = sandbox_id
+        self.id = _validate_sandbox_id(sandbox_id)
         self._client = client
         self._transport: TransportMode = transport
         self._native_available: bool | None = None if transport == "auto" else (transport == "native")
@@ -438,7 +457,7 @@ class Desktop:
         cls,
         size: str = "sealed-4x8",
         *,
-        keep_alive: bool = True,
+        keep_alive: bool | None = None,
         max_spend_usd: float | Decimal | str | None = None,
         network: Literal["internet", "deny_all", "allowlist"] = "internet",
         egress_allowlist: list[str] | None = None,
@@ -478,13 +497,15 @@ class Desktop:
         if egress_allowlist is not None:
             body["egress_allowlist"] = egress_allowlist
 
-        if keep_alive:
+        if keep_alive is True:
             body["keep_alive"] = True
             if lifetime_seconds is not None:
                 body["lifetime_seconds"] = int(lifetime_seconds)
-        else:
+        elif keep_alive is False:
             body["keep_alive"] = False
             body["lifetime_seconds"] = int(lifetime_seconds or 3600)
+        elif lifetime_seconds is not None:
+            body["lifetime_seconds"] = int(lifetime_seconds)
 
         if max_spend_usd is not None:
             body["max_spend_usd"] = str(Decimal(str(max_spend_usd)))
@@ -501,15 +522,13 @@ class Desktop:
             idempotency_key=idem,
             retry_on_transient=True,
         )
-        sandbox_id = str(view.get("id") or view.get("sandbox_id") or "")
-        if not sandbox_id:
-            raise DesktopAPIError(500, "missing_sandbox_id", f"Create returned no sandbox id: {view}")
+        sandbox_id = _validate_sandbox_id(str(view.get("id") or view.get("sandbox_id") or ""))
 
         if wait:
             deadline = time.monotonic() + wait_timeout_s
             while True:
                 state = str(view.get("state") or "")
-                tstart = view.get("template_start")
+                tstart = _template_start_state(view)
                 if state in ("failed", "deleting", "deleted"):
                     raise DesktopNotReadyError(
                         503,

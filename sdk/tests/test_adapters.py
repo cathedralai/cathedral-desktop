@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from cathedral_computer import AnthropicComputerAdapter, OpenAIComputerAdapter
+from cathedral_computer.errors import DesktopAPIError, DesktopInputUncertainError
 from cathedral_computer.models import ActionResult, Screenshot
 
 
@@ -115,6 +116,36 @@ def test_openai_adapter_actions_and_safety_checks():
     out2 = adapter.handle(call_drag, on_safety_checks=lambda checks: checks)
     assert out2["acknowledged_safety_checks"] == [{"id": "sc1", "code": "malicious_instructions"}]
     assert desk.calls[-1][1]["actions"][0]["path"] == [[10, 20], [80, 90]]
+
+
+def test_anthropic_handle_turn_returns_is_error_tool_results_on_batch_failure():
+    class FailingDesktop(FakeDesktop):
+        def batch(self, actions: list[dict[str, Any]], **kwargs: Any) -> ActionResult:
+            raise DesktopInputUncertainError(502, "desktop_input_failed", "xdotool died", actions_executed=1)
+
+    adapter = AnthropicComputerAdapter(FailingDesktop())
+    turn = [
+        SimpleNamespace(id="tu1", name="computer", input={"action": "left_click", "coordinate": [100, 100]}),
+        SimpleNamespace(id="tu2", name="computer", input={"action": "type", "text": "hello"}),
+    ]
+    results = adapter.handle_turn(turn)
+    assert len(results) == 2
+    assert [r["tool_use_id"] for r in results] == ["tu1", "tu2"]
+    assert all(r.get("is_error") is True for r in results)
+    assert "uncertain" in results[0]["content"][0]["text"].lower()
+
+    class FailingShotDesktop(FakeDesktop):
+        def screenshot(self, **kwargs: Any) -> Screenshot:
+            raise DesktopAPIError(503, "unavailable", "busy")
+
+    adapter2 = AnthropicComputerAdapter(FailingShotDesktop())
+    turn2 = [
+        SimpleNamespace(id="s1", name="computer", input={"action": "screenshot"}),
+        SimpleNamespace(id="s2", name="computer", input={"action": "screenshot"}),
+    ]
+    results2 = adapter2.handle_turn(turn2)
+    assert len(results2) == 2
+    assert all(r.get("is_error") is True for r in results2)
 
 
 def test_examples_are_valid_python_and_concise():

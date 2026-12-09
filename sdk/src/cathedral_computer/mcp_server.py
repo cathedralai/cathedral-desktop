@@ -23,6 +23,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 from .client import CathedralHTTPClient, SDK_VERSION, resolve_credentials
 from .desktop import Desktop
@@ -50,7 +51,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "size": {"type": "string", "default": "sealed-4x8"},
-                "keep_alive": {"type": "boolean", "default": True},
+                "keep_alive": {"type": ["boolean", "null"], "default": None},
                 "max_spend_usd": {"type": ["number", "string", "null"]},
                 "network": {"type": "string", "enum": ["internet", "deny_all", "allowlist"], "default": "internet"},
                 "lifetime_seconds": {"type": ["integer", "null"]},
@@ -237,9 +238,11 @@ class DesktopMCPHandler:
     def _call_tool(self, api_key: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
         scope = _key_scope(api_key)
         if name == "create":
+            raw_keep_alive = args.get("keep_alive")
+            keep_alive = raw_keep_alive if isinstance(raw_keep_alive, bool) else None
             desktop = Desktop.create(
                 size=str(args.get("size") or "sealed-4x8"),
-                keep_alive=bool(args.get("keep_alive", True)),
+                keep_alive=keep_alive,
                 max_spend_usd=args.get("max_spend_usd"),
                 network=args.get("network") or "internet",
                 lifetime_seconds=args.get("lifetime_seconds"),
@@ -565,6 +568,20 @@ def build_http_server(
         def do_POST(self) -> None:  # noqa: N802
             if self.path not in ("/mcp", "/"):
                 self._send_json(404, {"error": "not_found"})
+                return
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin:
+                parsed_origin = urlparse(origin)
+                if parsed_origin.scheme not in ("http", "https") or (parsed_origin.hostname or "").lower() not in (
+                    "localhost",
+                    "127.0.0.1",
+                    "::1",
+                ):
+                    self._send_json(403, {"error": "origin_not_allowed"})
+                    return
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                self._send_json(415, {"error": "unsupported_media_type"})
                 return
             length = int(self.headers.get("Content-Length") or "0")
             if length <= 0 or length > 4 * 1024 * 1024:
