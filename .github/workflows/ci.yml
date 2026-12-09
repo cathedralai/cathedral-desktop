@@ -91,6 +91,8 @@ jobs:
         run: bash tee/web/test-get-novnc.sh
       - name: Customer wording guard
         run: python tee/test_wording.py
+      - name: TypeScript SDK tests
+        run: node --test sdk/ts/tests/*.test.mjs
 
   interop:
     needs: boxd
