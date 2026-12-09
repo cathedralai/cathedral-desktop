@@ -16,10 +16,12 @@ process in a room (gVisor sandbox) reads the same monotonic clock, so the probe
 """
 
 import base64
+import errno
 import json
 import os
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -52,27 +54,67 @@ def persist_profile_enabled(environ=None):
     return env.get(PERSIST_PROFILE_ENV, "").strip() == "1"
 
 
-def prepare_chromium_profile(profile_dir=CHROMIUM_PROFILE_DIR, uid=UID, gid=GID, chown=os.chown):
+DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _open_owned_subdir(parent_fd, name, mode, uid, gid, fchown=os.fchown):
+    """Create (if absent) and open a direct child directory without ever following symlinks,
+    then fchown the open directory descriptor to uid:gid.
+    """
+    if not name or "/" in name or name in (".", ".."):
+        raise OSError(errno.EINVAL, f"unsafe directory component: {name!r}")
+    try:
+        os.mkdir(name, mode, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    fd = os.open(name, DIR_OPEN_FLAGS, dir_fd=parent_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise OSError(errno.ENOTDIR, f"not a directory: {name}")
+        if fchown is not None:
+            fchown(fd, uid, gid)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def prepare_chromium_profile(profile_dir=CHROMIUM_PROFILE_DIR, uid=UID, gid=GID, fchown=os.fchown):
     """Ensure the persisted Chromium profile directory exists, is owned by uid 10001,
     and has no stale Chromium singleton lockfiles left over from a previous container/snapshot.
+
+    Opens every path component under the customer-writable /work root with
+    O_NOFOLLOW | O_DIRECTORY and uses fchown/unlinkat(dir_fd=...) so root PID 1
+    can never chown or unlink through a symlink.
     """
-    parent = os.path.dirname(profile_dir)
-    if parent:
-        os.makedirs(parent, mode=0o755, exist_ok=True)
-        if chown is not None:
-            chown(parent, uid, gid)
-    os.makedirs(profile_dir, mode=0o700, exist_ok=True)
-    if chown is not None:
-        chown(profile_dir, uid, gid)
-    removed = []
-    for name in CHROMIUM_SINGLETON_FILES:
-        path = os.path.join(profile_dir, name)
-        try:
-            os.unlink(path)
-            removed.append(name)
-        except FileNotFoundError:
-            pass
-    return removed
+    norm = os.path.normpath(profile_dir)
+    parent_dir = os.path.dirname(norm)
+    chromium_name = os.path.basename(norm)
+    work_root = os.path.dirname(parent_dir)
+    config_name = os.path.basename(parent_dir)
+    if not work_root or not config_name or not chromium_name:
+        raise OSError(errno.EINVAL, f"invalid Chromium profile path: {profile_dir!r}")
+
+    work_fd = os.open(work_root, DIR_OPEN_FLAGS)
+    config_fd = None
+    profile_fd = None
+    try:
+        config_fd = _open_owned_subdir(work_fd, config_name, 0o755, uid, gid, fchown=fchown)
+        profile_fd = _open_owned_subdir(config_fd, chromium_name, 0o700, uid, gid, fchown=fchown)
+        os.fchmod(profile_fd, 0o700)
+        removed = []
+        for name in CHROMIUM_SINGLETON_FILES:
+            try:
+                os.unlink(name, dir_fd=profile_fd)
+                removed.append(name)
+            except FileNotFoundError:
+                pass
+        return removed
+    finally:
+        for fd in (profile_fd, config_fd, work_fd):
+            if fd is not None:
+                os.close(fd)
 
 
 def chromium_extra_env(environ=None, profile_dir=CHROMIUM_PROFILE_DIR):
@@ -83,6 +125,32 @@ def chromium_extra_env(environ=None, profile_dir=CHROMIUM_PROFILE_DIR):
         PERSIST_PROFILE_ENV: "1",
         CHROMIUM_USER_DATA_DIR_ENV: profile_dir,
     }
+
+
+def build_sway_env(environ=None, profile_dir=CHROMIUM_PROFILE_DIR, fchown=os.fchown):
+    """Build Sway's environment, preparing the persisted Chromium profile when enabled.
+
+    Never raises OSError on profile setup failure: logs a warning and falls back to
+    the default ephemeral Chromium profile so PID 1 keeps the desktop running.
+    """
+    sway_env = {
+        "WLR_BACKENDS": "headless",
+        "WLR_RENDERER": "pixman",
+        "WLR_LIBINPUT_NO_DEVICES": "1",
+    }
+    if persist_profile_enabled(environ):
+        try:
+            removed = prepare_chromium_profile(profile_dir=profile_dir, fchown=fchown)
+        except OSError as exc:
+            log(f"warning: skipping persisted Chromium profile at {profile_dir}: {exc}")
+        else:
+            sway_env.update(chromium_extra_env(environ=environ, profile_dir=profile_dir))
+            if removed:
+                log(f"persisted Chromium profile ready at {profile_dir} "
+                    f"(cleaned stale: {', '.join(removed)})")
+            else:
+                log(f"persisted Chromium profile ready at {profile_dir}")
+    return sway_env
 
 
 class Stop(Exception):
@@ -267,19 +335,7 @@ def main():
     children = {}
     try:
         try:
-            sway_env = {
-                "WLR_BACKENDS": "headless",
-                "WLR_RENDERER": "pixman",
-                "WLR_LIBINPUT_NO_DEVICES": "1",
-            }
-            if persist_profile_enabled():
-                removed = prepare_chromium_profile()
-                sway_env.update(chromium_extra_env())
-                if removed:
-                    log(f"persisted Chromium profile ready at {CHROMIUM_PROFILE_DIR} "
-                        f"(cleaned stale: {', '.join(removed)})")
-                else:
-                    log(f"persisted Chromium profile ready at {CHROMIUM_PROFILE_DIR}")
+            sway_env = build_sway_env()
             children["sway"] = spawn(
                 ["dbus-run-session", "--", "sway"],
                 "sway.log",

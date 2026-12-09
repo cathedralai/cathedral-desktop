@@ -161,18 +161,19 @@ class SupervisorPersistProfileTest(unittest.TestCase):
             prefs = Path(profile_dir, "Local State")
             prefs.write_text('{"profile": {}}')
 
-            chown_calls = []
+            fchown_calls = []
 
-            def fake_chown(path, uid, gid):
-                chown_calls.append((path, uid, gid))
+            def fake_fchown(fd, uid, gid):
+                st = os.fstat(fd)
+                fchown_calls.append((st.st_ino, uid, gid))
 
-            removed = self.sup.prepare_chromium_profile(profile_dir=profile_dir, chown=fake_chown)
+            removed = self.sup.prepare_chromium_profile(profile_dir=profile_dir, fchown=fake_fchown)
             self.assertEqual(set(removed), {"SingletonLock", "SingletonCookie", "SingletonSocket"})
             self.assertEqual(
-                chown_calls,
+                fchown_calls,
                 [
-                    (os.path.join(td, ".config"), 10001, 10001),
-                    (profile_dir, 10001, 10001),
+                    (os.lstat(os.path.join(td, ".config")).st_ino, 10001, 10001),
+                    (os.lstat(profile_dir).st_ino, 10001, 10001),
                 ],
             )
             for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
@@ -181,26 +182,94 @@ class SupervisorPersistProfileTest(unittest.TestCase):
             self.assertEqual(prefs.read_text(), '{"profile": {}}')
 
             # Second call with no stale files is idempotent and returns [].
-            self.assertEqual(self.sup.prepare_chromium_profile(profile_dir=profile_dir, chown=fake_chown), [])
+            self.assertEqual(self.sup.prepare_chromium_profile(profile_dir=profile_dir, fchown=fake_fchown), [])
 
     def test_prepare_chromium_profile_creates_missing_dirs_with_0700(self):
         with tempfile.TemporaryDirectory() as td:
             profile_dir = os.path.join(td, ".config", "chromium")
-            chown_calls = []
+            fchown_calls = []
             removed = self.sup.prepare_chromium_profile(
                 profile_dir=profile_dir,
-                chown=lambda p, u, g: chown_calls.append((p, u, g)),
+                fchown=lambda fd, u, g: fchown_calls.append((os.fstat(fd).st_ino, u, g)),
             )
             self.assertEqual(removed, [])
             self.assertTrue(os.path.isdir(profile_dir))
-            self.assertEqual(stat.S_IMODE(os.stat(profile_dir).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(profile_dir).st_mode), 0o700)
             self.assertEqual(
-                chown_calls,
+                fchown_calls,
                 [
-                    (os.path.join(td, ".config"), 10001, 10001),
-                    (profile_dir, 10001, 10001),
+                    (os.lstat(os.path.join(td, ".config")).st_ino, 10001, 10001),
+                    (os.lstat(profile_dir).st_ino, 10001, 10001),
                 ],
             )
+
+    def test_prepare_chromium_profile_refuses_symlinks_without_fchown(self):
+        with tempfile.TemporaryDirectory() as td:
+            outside = os.path.join(td, "outside_root_dir")
+            os.makedirs(outside, exist_ok=True)
+            victim_file = Path(outside, "SingletonLock")
+            victim_file.write_text("do-not-delete")
+
+            # Case 1: /work/.config is a symlink to an outside directory.
+            work1 = os.path.join(td, "work1")
+            os.makedirs(work1, exist_ok=True)
+            os.symlink(outside, os.path.join(work1, ".config"))
+            fchown_calls = []
+            with self.assertRaises(OSError):
+                self.sup.prepare_chromium_profile(
+                    profile_dir=os.path.join(work1, ".config", "chromium"),
+                    fchown=lambda fd, u, g: fchown_calls.append((fd, u, g)),
+                )
+            self.assertEqual(fchown_calls, [], "must never fchown through a symlinked .config")
+
+            # Case 2: /work/.config/chromium is a symlink to an outside directory.
+            work2 = os.path.join(td, "work2")
+            os.makedirs(os.path.join(work2, ".config"), exist_ok=True)
+            os.symlink(outside, os.path.join(work2, ".config", "chromium"))
+            fchown_inodes = []
+            with self.assertRaises(OSError):
+                self.sup.prepare_chromium_profile(
+                    profile_dir=os.path.join(work2, ".config", "chromium"),
+                    fchown=lambda fd, u, g: fchown_inodes.append(os.fstat(fd).st_ino),
+                )
+            self.assertNotIn(os.lstat(outside).st_ino, fchown_inodes, "must never fchown symlink target")
+            self.assertTrue(victim_file.exists(), "must never unlink files through symlinked chromium dir")
+
+    def test_build_sway_env_catches_oserror_and_falls_back_cleanly(self):
+        with tempfile.TemporaryDirectory() as td:
+            outside = os.path.join(td, "outside")
+            os.makedirs(outside, exist_ok=True)
+            work = os.path.join(td, "work")
+            os.makedirs(work, exist_ok=True)
+            os.symlink(outside, os.path.join(work, ".config"))
+
+            # Symlink triggers OSError; build_sway_env must not crash PID 1 and must not export user-data-dir.
+            env = self.sup.build_sway_env(
+                environ={"DESKTOP_PERSIST_PROFILE": "1"},
+                profile_dir=os.path.join(work, ".config", "chromium"),
+                fchown=lambda fd, u, g: None,
+            )
+            self.assertEqual(env["WLR_BACKENDS"], "headless")
+            self.assertNotIn("DESKTOP_CHROMIUM_USER_DATA_DIR", env)
+
+            # Missing /work root also falls back cleanly instead of raising OSError.
+            env_missing = self.sup.build_sway_env(
+                environ={"DESKTOP_PERSIST_PROFILE": "1"},
+                profile_dir=os.path.join(td, "nonexistent-work", ".config", "chromium"),
+                fchown=lambda fd, u, g: None,
+            )
+            self.assertNotIn("DESKTOP_CHROMIUM_USER_DATA_DIR", env_missing)
+
+            # Valid directory exports DESKTOP_CHROMIUM_USER_DATA_DIR.
+            good_work = os.path.join(td, "good_work")
+            os.makedirs(good_work, exist_ok=True)
+            good_profile = os.path.join(good_work, ".config", "chromium")
+            env_ok = self.sup.build_sway_env(
+                environ={"DESKTOP_PERSIST_PROFILE": "1"},
+                profile_dir=good_profile,
+                fchown=lambda fd, u, g: None,
+            )
+            self.assertEqual(env_ok["DESKTOP_CHROMIUM_USER_DATA_DIR"], good_profile)
 
 
 if __name__ == "__main__":
