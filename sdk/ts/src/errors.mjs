@@ -48,20 +48,26 @@ export class DesktopHumanInControlError extends DesktopAPIError {
    * @param {{
    *   detail?: Record<string, unknown>,
    *   retryAfterMs?: number | null,
+   *   controller?: string,
    *   owner?: string,
+   *   holder?: string | null,
    *   reason?: string | null,
    *   leaseId?: string | null,
    *   expiresAt?: string | null,
+   *   leaseExpiresAt?: string | null,
    *   idempotencyKey?: string | null,
    * }} [options]
    */
   constructor(statusCode, code, message, options = {}) {
     super(statusCode, code, message, options);
     this.inputSent = false;
-    this.owner = options.owner ?? "human";
+    this.controller = options.controller ?? options.owner ?? "human";
+    this.owner = this.controller;
+    this.holder = options.holder ?? null;
     this.reason = options.reason ?? null;
     this.leaseId = options.leaseId ?? null;
-    this.expiresAt = options.expiresAt ?? null;
+    this.expiresAt = options.leaseExpiresAt ?? options.expiresAt ?? null;
+    this.leaseExpiresAt = this.expiresAt;
     this.retryAfterMs = options.retryAfterMs ?? null;
   }
 }

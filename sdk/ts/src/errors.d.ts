@@ -32,18 +32,24 @@ export class DesktopNotReadyError extends DesktopAPIError {}
 
 export interface DesktopHumanInControlErrorOptions extends DesktopAPIErrorOptions {
   retryAfterMs?: number | null;
+  controller?: string;
   owner?: string;
+  holder?: string | null;
   reason?: string | null;
   leaseId?: string | null;
   expiresAt?: string | null;
+  leaseExpiresAt?: string | null;
 }
 
 export class DesktopHumanInControlError extends DesktopAPIError {
   readonly inputSent: false;
+  readonly controller: string;
   readonly owner: string;
+  readonly holder: string | null;
   readonly reason: string | null;
   readonly leaseId: string | null;
   readonly expiresAt: string | null;
+  readonly leaseExpiresAt: string | null;
   readonly retryAfterMs: number | null;
 
   constructor(

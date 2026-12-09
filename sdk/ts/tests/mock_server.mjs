@@ -21,8 +21,13 @@ export async function startMockServer() {
     nativeMode: "ok", // "ok" | "disabled_503" | "not_found_404"
     inputFailure: null, // null | { status: number, body: object }
     humanInControl: false,
+    holder: null,
     leaseId: null,
-    controlReason: null,
+    startedAt: null,
+    renewedAt: null,
+    expiresAt: null,
+    remainingSeconds: 0,
+    expiredAutoHandback: false,
     createPollsRemaining: 1,
     deletePollsRemaining: 1,
     port6080Enabled: true,
@@ -128,44 +133,66 @@ export async function startMockServer() {
       return;
     }
 
-    // Control status / takeover / handback
+    // Control status / takeover / handback (aligned with polariscomputer#2595)
     if (req.method === "GET" && url.pathname === "/v1/sandboxes/sb-test-001/desktop/control") {
       sendJson(200, {
-        owner: state.humanInControl ? "human" : "agent",
-        human_in_control: state.humanInControl,
-        lease_id: state.leaseId,
-        reason: state.controlReason,
-        expires_at: state.humanInControl ? "2026-12-09T12:00:00Z" : null,
+        sandbox_id: "sb-test-001",
+        controller: state.humanInControl ? "human" : "agent",
+        holder: state.humanInControl ? state.holder : null,
+        lease_id: state.humanInControl ? state.leaseId : null,
+        started_at: state.humanInControl ? state.startedAt : null,
+        renewed_at: state.humanInControl ? state.renewedAt : null,
+        expires_at: state.expiresAt,
+        remaining_seconds: state.humanInControl ? state.remainingSeconds : 0,
+        expired_auto_handback: state.expiredAutoHandback,
       });
       return;
     }
 
     if (req.method === "POST" && url.pathname === "/v1/sandboxes/sb-test-001/desktop/takeover") {
+      const action = state.humanInControl ? "renewed" : "started";
       state.humanInControl = true;
-      state.leaseId = "lease-human-1";
-      state.controlReason = jsonBody?.reason ?? "operator takeover";
+      state.holder = "user-uuid-42";
+      state.leaseId = jsonBody?.lease_id ?? "lease-human-1";
+      state.startedAt = state.startedAt ?? "2026-12-09T11:00:00+00:00";
+      state.renewedAt = "2026-12-09T11:00:05+00:00";
+      state.expiresAt = "2026-12-09T11:05:00+00:00";
+      state.remainingSeconds = Math.min(300, Math.max(15, Number(jsonBody?.ttl_seconds ?? 120)));
+      state.expiredAutoHandback = false;
       sendJson(200, {
-        owner: "human",
-        human_in_control: true,
+        sandbox_id: "sb-test-001",
+        controller: "human",
+        holder: state.holder,
         lease_id: state.leaseId,
-        reason: state.controlReason,
-        expires_at: "2026-12-09T12:00:00Z",
-        viewer_url: "https://cathedral.computer/viewer/sb-test-001",
-        room_receipt_id: nextReceipt(),
+        started_at: state.startedAt,
+        renewed_at: state.renewedAt,
+        expires_at: state.expiresAt,
+        remaining_seconds: state.remainingSeconds,
+        expired_auto_handback: false,
+        action,
       });
       return;
     }
 
     if (req.method === "POST" && url.pathname === "/v1/sandboxes/sb-test-001/desktop/handback") {
       state.humanInControl = false;
-      const oldLease = state.leaseId;
+      state.holder = null;
       state.leaseId = null;
-      state.controlReason = null;
+      state.startedAt = null;
+      state.renewedAt = null;
+      state.expiresAt = null;
+      state.remainingSeconds = 0;
+      state.expiredAutoHandback = false;
       sendJson(200, {
-        owner: "agent",
-        human_in_control: false,
-        lease_id: oldLease,
-        room_receipt_id: nextReceipt(),
+        sandbox_id: "sb-test-001",
+        controller: "agent",
+        holder: null,
+        lease_id: null,
+        started_at: null,
+        renewed_at: null,
+        expires_at: null,
+        remaining_seconds: 0,
+        expired_auto_handback: false,
       });
       return;
     }
@@ -181,19 +208,16 @@ export async function startMockServer() {
         return;
       }
       if (state.humanInControl) {
-        sendJson(
-          409,
-          {
-            detail: {
-              error: "desktop_human_in_control",
-              message: "Human operator currently controls desktop.",
-              owner: "human",
-              lease_id: state.leaseId,
-              reason: state.controlReason,
-              retry_after_ms: 25,
-            },
+        sendJson(409, {
+          detail: {
+            error: "desktop_human_in_control",
+            retry_after_ms: 25,
+            lease_expires_at: state.expiresAt,
+            holder: state.holder,
+            lease_id: state.leaseId,
+            billed: false,
           },
-        );
+        });
         return;
       }
       const fmt = url.searchParams.get("format") === "jpeg" ? "jpeg" : "png";
@@ -226,11 +250,11 @@ export async function startMockServer() {
         sendJson(409, {
           detail: {
             error: "desktop_human_in_control",
-            message: "Human operator currently controls desktop.",
-            owner: "human",
-            lease_id: state.leaseId,
-            reason: state.controlReason,
             retry_after_ms: 25,
+            lease_expires_at: state.expiresAt,
+            holder: state.holder,
+            lease_id: state.leaseId,
+            billed: false,
           },
         });
         return;

@@ -13,8 +13,53 @@ import {
   DesktopSoldOutError,
   resolveCredentials,
   USER_AGENT,
+  validateApiBase,
 } from "../src/index.mjs";
 import { startMockServer } from "./mock_server.mjs";
+
+test("URL/Bearer guard rejects external paths and non-https non-loopback baseUrls", async () => {
+  let fetchCalls = 0;
+  const spyFetch = async () => {
+    fetchCalls += 1;
+    throw new Error("fetch must not be called for rejected URLs");
+  };
+
+  // Non-https remote baseUrl rejected by default.
+  assert.throws(
+    () => new CathedralHTTPClient({ apiKey: "cc_secret", apiBase: "http://evil.example.com", fetchImpl: spyFetch }),
+    DesktopAuthError,
+  );
+  assert.throws(
+    () => validateApiBase("ftp://cathedral.computer"),
+    DesktopAuthError,
+  );
+
+  // Explicit allowInsecureHttp permits http:// for testing; loopback http:// always permitted.
+  assert.doesNotThrow(() => validateApiBase("http://localhost:8080"));
+  assert.doesNotThrow(() => validateApiBase("http://127.0.0.1:8080"));
+  assert.doesNotThrow(() => validateApiBase("http://[::1]:8080"));
+  assert.doesNotThrow(() => validateApiBase("https://cathedral.computer"));
+  assert.doesNotThrow(() => validateApiBase("http://internal.test:8080", true));
+
+  const client = new CathedralHTTPClient({
+    apiKey: "cc_secret",
+    apiBase: "https://cathedral.computer",
+    fetchImpl: spyFetch,
+  });
+
+  // Never allow path arguments that could steer Authorization: Bearer to another host.
+  for (const badPath of [
+    "https://attacker.example/steal",
+    "http://attacker.example/steal",
+    "//attacker.example/steal",
+    "v1/sandboxes",
+    "/\\attacker.example/steal",
+    "",
+  ]) {
+    await assert.rejects(() => client.requestRaw("GET", badPath), DesktopAuthError);
+  }
+  assert.equal(fetchCalls, 0, "Rejected paths must never invoke fetch");
+});
 
 test("CathedralHTTPClient never follows redirects and never leaks Authorization header", async () => {
   const mock = await startMockServer();

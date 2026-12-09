@@ -97,11 +97,19 @@ export interface ViewerLink {
 
 export interface ControlStatus {
   sandboxId: string;
+  controller: ControlOwner;
   owner: ControlOwner;
   humanInControl: boolean;
+  holder: string | null;
   leaseId: string | null;
-  reason: string | null;
+  startedAt: string | null;
+  renewedAt: string | null;
   expiresAt: string | null;
+  leaseExpiresAt: string | null;
+  remainingSeconds: number;
+  expiredAutoHandback: boolean;
+  action: "started" | "renewed" | null;
+  reason: string | null;
   viewerUrl: string | null;
   trustNotice: string;
   raw: Record<string, unknown>;

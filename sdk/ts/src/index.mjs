@@ -10,6 +10,7 @@ export {
   resolveCredentials,
   SDK_VERSION,
   USER_AGENT,
+  validateApiBase,
 } from "./client.mjs";
 export {
   Desktop,

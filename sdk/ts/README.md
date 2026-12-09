@@ -70,7 +70,7 @@ try {
 ## Human Takeover and Handback (`409 desktop_human_in_control`)
 
 ```js
-const status = await desktop.takeover({ ttlSeconds: 600, reason: "2FA login" });
+const status = await desktop.takeover({ ttlSeconds: 300 });
 // Agent calls with waitOnTakeover: true pause on 409 desktop_human_in_control
 // and resume cleanly once handback() returns control to the agent:
 const res = await desktop.click(200, 150, { waitOnTakeover: true });

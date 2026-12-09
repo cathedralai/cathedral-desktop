@@ -14,11 +14,13 @@ export interface ResolvedCredentials {
 }
 
 export function resolveCredentials(options?: CredentialsOptions): ResolvedCredentials;
+export function validateApiBase(apiBase: string, allowInsecureHttp?: boolean): URL;
 export function newIdempotencyKey(prefix?: string): string;
 export function sleep(ms: number): Promise<void>;
 
 export interface CathedralHTTPClientOptions extends CredentialsOptions {
   unsealedOptOut?: boolean;
+  allowInsecureHttp?: boolean;
   timeoutMs?: number;
   userAgent?: string;
   fetchImpl?: typeof fetch;
@@ -39,6 +41,7 @@ export interface RequestOptions {
 export class CathedralHTTPClient {
   readonly apiBase: string;
   readonly unsealedOptOut: boolean;
+  readonly allowInsecureHttp: boolean;
   readonly timeoutMs: number;
   readonly userAgent: string;
 

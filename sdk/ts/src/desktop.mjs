@@ -191,18 +191,43 @@ function templateStartState(view) {
 }
 
 /**
+ * Parse desktop takeover/control status aligned with polariscomputer#2595
+ * (DesktopControlStatusResponse / DesktopTakeoverResponse).
  * @param {string} sandboxId
  * @param {Record<string, any>} data
  */
 function parseControlStatus(sandboxId, data) {
-  const owner = data?.owner === "human" || data?.human_in_control === true ? "human" : "agent";
+  const controller =
+    data?.controller === "human" ||
+    data?.owner === "human" ||
+    data?.human_in_control === true
+      ? "human"
+      : "agent";
+  const expiresAt =
+    typeof data?.expires_at === "string"
+      ? data.expires_at
+      : typeof data?.lease_expires_at === "string"
+        ? data.lease_expires_at
+        : null;
+  const remainingSeconds =
+    typeof data?.remaining_seconds === "number" && Number.isFinite(data.remaining_seconds)
+      ? Math.max(0, Math.trunc(data.remaining_seconds))
+      : 0;
   return {
-    sandboxId,
-    owner,
-    humanInControl: owner === "human",
-    leaseId: typeof data?.lease_id === "string" ? data.lease_id : null,
+    sandboxId: typeof data?.sandbox_id === "string" ? data.sandbox_id : sandboxId,
+    controller,
+    owner: controller,
+    humanInControl: controller === "human",
+    holder: typeof data?.holder === "string" && data.holder.length > 0 ? data.holder : null,
+    leaseId: typeof data?.lease_id === "string" && data.lease_id.length > 0 ? data.lease_id : null,
+    startedAt: typeof data?.started_at === "string" ? data.started_at : null,
+    renewedAt: typeof data?.renewed_at === "string" ? data.renewed_at : null,
+    expiresAt,
+    leaseExpiresAt: expiresAt,
+    remainingSeconds,
+    expiredAutoHandback: Boolean(data?.expired_auto_handback),
+    action: data?.action === "started" || data?.action === "renewed" ? data.action : null,
     reason: typeof data?.reason === "string" ? data.reason : null,
-    expiresAt: typeof data?.expires_at === "string" ? data.expires_at : null,
     viewerUrl: typeof data?.viewer_url === "string" ? data.viewer_url : null,
     trustNotice: TRUST_NOTICE_TAKEOVER,
     raw: data ?? {},
@@ -589,10 +614,13 @@ export class Desktop {
           "desktop_human_in_control",
           `Human still holds desktop control after waiting ${timeoutMs}ms.`,
           {
+            controller: status.controller,
             owner: status.owner,
+            holder: status.holder,
             reason: status.reason,
             leaseId: status.leaseId,
             expiresAt: status.expiresAt,
+            leaseExpiresAt: status.leaseExpiresAt,
             detail: status.raw,
           },
         );
@@ -602,54 +630,61 @@ export class Desktop {
   }
 
   /**
-   * Transfer desktop control to a human operator (agent input calls will receive 409).
-   * @param {{ ttlSeconds?: number, reason?: string, includeViewer?: boolean }} [options]
+   * Acquire or renew a human takeover lease (polariscomputer#2595 DesktopTakeoverRequest).
+   * Agent desktop input calls receive 409 desktop_human_in_control while the lease is live.
+   * @param {{ ttlSeconds?: number, force?: boolean, leaseId?: string, viewerGrantId?: string }} [options]
    */
   async takeover(options = {}) {
     const t0 = performance.now();
     /** @type {Record<string, unknown>} */
     const body = {};
     if (options.ttlSeconds !== undefined) body.ttl_seconds = Math.trunc(options.ttlSeconds);
-    if (options.reason !== undefined) body.reason = options.reason;
-    if (options.includeViewer !== undefined) body.include_viewer = Boolean(options.includeViewer);
+    if (options.force !== undefined) body.force = Boolean(options.force);
+    if (options.leaseId !== undefined) body.lease_id = options.leaseId;
+    if (options.viewerGrantId !== undefined) body.viewer_grant_id = options.viewerGrantId;
 
     const { data } = await this._client.requestJson("POST", `/v1/sandboxes/${this.id}/desktop/takeover`, {
       jsonBody: body,
     });
-    const status = parseControlStatus(this.id, { ...data, owner: data.owner ?? "human" });
+    const status = parseControlStatus(this.id, {
+      ...data,
+      controller: data.controller ?? data.owner ?? "human",
+    });
     this._recordStep(
       "takeover",
       "api",
       typeof data.room_receipt_id === "string" ? data.room_receipt_id : null,
       typeof data.room_receipt_url === "string" ? data.room_receipt_url : null,
       performance.now() - t0,
-      `takeover owner=${status.owner}`,
+      `takeover controller=${status.controller}`,
     );
     return status;
   }
 
   /**
-   * Hand desktop control back from human to agent.
-   * @param {{ leaseId?: string, reason?: string }} [options]
+   * Hand desktop control back from human to agent (polariscomputer#2595 DesktopHandbackRequest).
+   * @param {{ leaseId?: string }} [options]
    */
   async handback(options = {}) {
     const t0 = performance.now();
     /** @type {Record<string, unknown>} */
     const body = {};
     if (options.leaseId !== undefined) body.lease_id = options.leaseId;
-    if (options.reason !== undefined) body.reason = options.reason;
 
     const { data } = await this._client.requestJson("POST", `/v1/sandboxes/${this.id}/desktop/handback`, {
       jsonBody: body,
     });
-    const status = parseControlStatus(this.id, { ...data, owner: data.owner ?? "agent" });
+    const status = parseControlStatus(this.id, {
+      ...data,
+      controller: data.controller ?? data.owner ?? "agent",
+    });
     this._recordStep(
       "handback",
       "api",
       typeof data.room_receipt_id === "string" ? data.room_receipt_id : null,
       typeof data.room_receipt_url === "string" ? data.room_receipt_url : null,
       performance.now() - t0,
-      `handback owner=${status.owner}`,
+      `handback controller=${status.controller}`,
     );
     return status;
   }

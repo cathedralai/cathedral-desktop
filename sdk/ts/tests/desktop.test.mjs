@@ -134,7 +134,7 @@ test("Desktop automatically falls back from native to receipted exec on 503 and 
   }
 });
 
-test("Takeover 409 desktop_human_in_control refuses by default and pauses/resumes cleanly with waitOnTakeover", async () => {
+test("Takeover #2595 payload shape and 409 desktop_human_in_control pause/resume", async () => {
   const mock = await startMockServer();
   try {
     const d = Desktop.connect("sb-test-001", {
@@ -144,15 +144,33 @@ test("Takeover 409 desktop_human_in_control refuses by default and pauses/resume
       takeoverTimeoutMs: 2000,
     });
 
-    const taken = await d.takeover({ ttlSeconds: 300, reason: "2FA prompt" });
+    const taken = await d.takeover({ ttlSeconds: 300 });
+    assert.equal(taken.sandboxId, "sb-test-001");
+    assert.equal(taken.controller, "human");
     assert.equal(taken.owner, "human");
     assert.equal(taken.humanInControl, true);
+    assert.equal(taken.holder, "user-uuid-42");
     assert.equal(taken.leaseId, "lease-human-1");
+    assert.equal(taken.startedAt, "2026-12-09T11:00:00+00:00");
+    assert.equal(taken.renewedAt, "2026-12-09T11:00:05+00:00");
+    assert.equal(taken.expiresAt, "2026-12-09T11:05:00+00:00");
+    assert.equal(taken.leaseExpiresAt, "2026-12-09T11:05:00+00:00");
+    assert.equal(taken.remainingSeconds, 300);
+    assert.equal(taken.expiredAutoHandback, false);
+    assert.equal(taken.action, "started");
+
+    // Renewal sends lease_id and returns action: "renewed".
+    const renewed = await d.takeover({ ttlSeconds: 180, leaseId: taken.leaseId });
+    assert.equal(renewed.action, "renewed");
+    assert.equal(renewed.remainingSeconds, 180);
 
     const cur = await d.controlStatus();
+    assert.equal(cur.controller, "human");
     assert.equal(cur.humanInControl, true);
+    assert.equal(cur.holder, "user-uuid-42");
+    assert.equal(cur.remainingSeconds, 180);
 
-    // Without waitOnTakeover, click raises DesktopHumanInControlError (inputSent === false).
+    // Without waitOnTakeover, click raises DesktopHumanInControlError with exact #2595 detail fields.
     await assert.rejects(
       () => d.click(10, 20),
       (err) => {
@@ -160,15 +178,19 @@ test("Takeover 409 desktop_human_in_control refuses by default and pauses/resume
         assert.equal(err.statusCode, 409);
         assert.equal(err.code, "desktop_human_in_control");
         assert.equal(err.inputSent, false);
+        assert.equal(err.controller, "human");
+        assert.equal(err.holder, "user-uuid-42");
         assert.equal(err.leaseId, "lease-human-1");
+        assert.equal(err.leaseExpiresAt, "2026-12-09T11:05:00+00:00");
+        assert.equal(err.retryAfterMs, 25);
         return true;
       },
     );
 
-    // With waitOnTakeover: true, agent pauses on 409, invokes callback, and resumes after handback().
+    // With waitOnTakeover, agent pauses on 409, invokes callback, and resumes after handback().
     let pauseNotified = 0;
     const handbackTimer = setTimeout(() => {
-      void d.handback({ leaseId: taken.leaseId, reason: "done" });
+      void d.handback({ leaseId: taken.leaseId });
     }, 60);
 
     try {
@@ -187,8 +209,19 @@ test("Takeover 409 desktop_human_in_control refuses by default and pauses/resume
     }
 
     const after = await d.controlStatus();
+    assert.equal(after.controller, "agent");
     assert.equal(after.owner, "agent");
     assert.equal(after.humanInControl, false);
+    assert.equal(after.remainingSeconds, 0);
+
+    // Verify expired_auto_handback=true maps cleanly to controller="agent".
+    mock.state.expiredAutoHandback = true;
+    mock.state.expiresAt = "2026-12-09T11:05:00+00:00";
+    const expired = await d.controlStatus();
+    assert.equal(expired.controller, "agent");
+    assert.equal(expired.humanInControl, false);
+    assert.equal(expired.expiredAutoHandback, true);
+    assert.equal(expired.leaseExpiresAt, "2026-12-09T11:05:00+00:00");
   } finally {
     await mock.close();
   }

@@ -135,8 +135,8 @@ export class Desktop {
     signal?: AbortSignal;
   }): Promise<ControlStatus>;
 
-  takeover(options?: { ttlSeconds?: number; reason?: string; includeViewer?: boolean }): Promise<ControlStatus>;
-  handback(options?: { leaseId?: string; reason?: string }): Promise<ControlStatus>;
+  takeover(options?: { ttlSeconds?: number; force?: boolean; leaseId?: string; viewerGrantId?: string }): Promise<ControlStatus>;
+  handback(options?: { leaseId?: string }): Promise<ControlStatus>;
   controlStatus(): Promise<ControlStatus>;
 
   screenshot(options?: ScreenshotOptions): Promise<Screenshot>;

@@ -37,7 +37,53 @@ const SOLD_OUT_CODES = new Set([
   "pool_empty",
 ]);
 
-const INSPECT_CUSTOM = Symbol.for("nodejs.util.inspect.custom");
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+
+/**
+ * Validate API base URL so Bearer tokens are never sent over plaintext HTTP to non-loopback hosts.
+ * @param {string} apiBase
+ * @param {boolean} [allowInsecureHttp]
+ * @returns {URL}
+ */
+export function validateApiBase(apiBase, allowInsecureHttp = false) {
+  let parsed;
+  try {
+    parsed = new URL(apiBase);
+  } catch {
+    throw new DesktopAuthError(`Invalid apiBase URL: ${JSON.stringify(apiBase)}`);
+  }
+  if (parsed.protocol === "https:") {
+    return parsed;
+  }
+  if (parsed.protocol === "http:") {
+    if (allowInsecureHttp || LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+      return parsed;
+    }
+    throw new DesktopAuthError(
+      `Refused insecure non-https apiBase (${parsed.origin}): pass https:// or allowInsecureHttp: true for testing.`,
+    );
+  }
+  throw new DesktopAuthError(`Unsupported apiBase scheme ${parsed.protocol}; expected https:`);
+}
+
+/**
+ * Validate a relative API path so requestRaw() can never transmit Bearer tokens to another host.
+ * @param {string} path
+ * @returns {string}
+ */
+function validateRelativePath(path) {
+  if (
+    typeof path !== "string" ||
+    !path.startsWith("/") ||
+    path.startsWith("//") ||
+    path.includes("\\")
+  ) {
+    throw new DesktopAuthError(
+      `Refused unsafe request path ${JSON.stringify(path)}: path must start with "/" and never target an external host.`,
+    );
+  }
+  return path;
+}
 
 /**
  * @param {string} rawPath
@@ -215,12 +261,25 @@ function throwApiError(status, raw, headers, ctx) {
     throw new DesktopAuthError(`HTTP ${status} (${code}): ${message}`);
   }
   if (status === 409 && code === "desktop_human_in_control") {
+    const controller = typeof detail.controller === "string"
+      ? detail.controller
+      : typeof detail.owner === "string"
+        ? detail.owner
+        : "human";
+    const leaseExpiresAt = typeof detail.lease_expires_at === "string"
+      ? detail.lease_expires_at
+      : typeof detail.expires_at === "string"
+        ? detail.expires_at
+        : null;
     throw new DesktopHumanInControlError(status, code, message, {
       ...baseOpts,
-      owner: typeof detail.owner === "string" ? detail.owner : "human",
+      controller,
+      owner: controller,
+      holder: typeof detail.holder === "string" ? detail.holder : null,
       reason: typeof detail.reason === "string" ? detail.reason : null,
       leaseId: typeof detail.lease_id === "string" ? detail.lease_id : null,
-      expiresAt: typeof detail.expires_at === "string" ? detail.expires_at : null,
+      expiresAt: leaseExpiresAt,
+      leaseExpiresAt,
       retryAfterMs: parseRetryAfterMs(headers, detail),
     });
   }
@@ -253,14 +312,18 @@ export function sleep(ms) {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 }
 
+const INSPECT_CUSTOM = Symbol.for("nodejs.util.inspect.custom");
+
 export class CathedralHTTPClient {
   #apiKey;
+  #baseOrigin;
 
   /**
    * @param {{
    *   apiKey?: string,
    *   apiBase?: string,
    *   unsealedOptOut?: boolean,
+   *   allowInsecureHttp?: boolean,
    *   timeoutMs?: number,
    *   userAgent?: string,
    *   fetchImpl?: typeof fetch,
@@ -268,9 +331,12 @@ export class CathedralHTTPClient {
    */
   constructor(options = {}) {
     const creds = resolveCredentials({ apiKey: options.apiKey, apiBase: options.apiBase });
+    const parsedBase = validateApiBase(creds.apiBase, Boolean(options.allowInsecureHttp));
     this.#apiKey = creds.apiKey;
+    this.#baseOrigin = parsedBase.origin;
     this.apiBase = creds.apiBase;
     this.unsealedOptOut = Boolean(options.unsealedOptOut);
+    this.allowInsecureHttp = Boolean(options.allowInsecureHttp);
     this.timeoutMs = options.timeoutMs ?? 60_000;
     this.userAgent = options.userAgent ?? USER_AGENT;
     this._fetch = options.fetchImpl ?? globalThis.fetch;
@@ -307,7 +373,13 @@ export class CathedralHTTPClient {
    * @returns {Promise<{ status: number, body: Uint8Array, headers: Headers }>}
    */
   async requestRaw(method, path, options = {}) {
-    const url = new URL(path.startsWith("http") ? path : `${this.apiBase}${path}`);
+    const safePath = validateRelativePath(path);
+    const url = new URL(`${this.apiBase}${safePath}`);
+    if (url.origin !== this.#baseOrigin) {
+      throw new DesktopAuthError(
+        `Refused cross-origin request to ${url.origin}; expected ${this.#baseOrigin}.`,
+      );
+    }
     if (options.query) {
       for (const [k, v] of Object.entries(options.query)) {
         if (v !== undefined && v !== null) {
