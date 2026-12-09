@@ -590,6 +590,7 @@ export class Desktop {
    */
   _shouldFallbackError(err) {
     if (this.transport !== "auto") return false;
+    if (err instanceof DesktopInputUncertainError) return false;
     if (err instanceof DesktopControlDisabledError) return true;
     if (err instanceof DesktopAPIError && err.statusCode === 404) return true;
     return false;

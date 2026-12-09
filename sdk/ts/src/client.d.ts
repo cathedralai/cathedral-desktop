@@ -2,6 +2,8 @@ export declare const SDK_VERSION: string;
 export declare const DEFAULT_API_BASE: string;
 export declare const USER_AGENT: string;
 export declare const CLIENT_HEADER: string;
+export declare const DEFAULT_MAX_RESPONSE_BYTES: number;
+export declare const DEFAULT_MAX_ERROR_BYTES: number;
 
 export interface CredentialsOptions {
   apiKey?: string;
@@ -22,6 +24,8 @@ export interface CathedralHTTPClientOptions extends CredentialsOptions {
   unsealedOptOut?: boolean;
   allowInsecureHttp?: boolean;
   timeoutMs?: number;
+  maxResponseBytes?: number;
+  maxErrorBytes?: number;
   userAgent?: string;
   fetchImpl?: typeof fetch;
 }
@@ -32,6 +36,8 @@ export interface RequestOptions {
   headers?: Record<string, string>;
   idempotencyKey?: string;
   timeoutMs?: number;
+  maxResponseBytes?: number;
+  maxErrorBytes?: number;
   retryOnTransient?: boolean;
   maxRetries?: number;
   isInput?: boolean;
@@ -43,6 +49,8 @@ export class CathedralHTTPClient {
   readonly unsealedOptOut: boolean;
   readonly allowInsecureHttp: boolean;
   readonly timeoutMs: number;
+  readonly maxResponseBytes: number;
+  readonly maxErrorBytes: number;
   readonly userAgent: string;
 
   constructor(options?: CathedralHTTPClientOptions);

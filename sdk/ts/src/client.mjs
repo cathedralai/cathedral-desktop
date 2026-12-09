@@ -28,6 +28,8 @@ export const SDK_VERSION = "0.1.0";
 export const DEFAULT_API_BASE = "https://cathedral.computer";
 export const USER_AGENT = `cathedral-computer-ts/${SDK_VERSION}`;
 export const CLIENT_HEADER = `cathedral-computer-ts/${SDK_VERSION}`;
+export const DEFAULT_MAX_RESPONSE_BYTES = 20 * 1024 * 1024;
+export const DEFAULT_MAX_ERROR_BYTES = 1 * 1024 * 1024;
 
 const SOLD_OUT_CODES = new Set([
   "sold_out",
@@ -312,6 +314,79 @@ export function sleep(ms) {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 }
 
+/**
+ * Read a fetch Response body while enforcing a hard upper byte limit.
+ * Checks Content-Length up front and streams chunks so oversized responses are aborted early.
+ *
+ * @param {Response} res
+ * @param {number} maxBytes
+ * @param {{ idempotencyKey?: string | null }} ctx
+ * @returns {Promise<Uint8Array>}
+ */
+async function readBoundedBody(res, maxBytes, ctx) {
+  const contentLengthHdr = res.headers.get("content-length");
+  if (contentLengthHdr !== null) {
+    const declared = Number(contentLengthHdr);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel("response_too_large").catch(() => {});
+      throw new DesktopAPIError(
+        res.status,
+        "response_too_large",
+        `Response body exceeds ${maxBytes} byte limit (Content-Length: ${declared}).`,
+        { detail: { max_bytes: maxBytes, content_length: declared }, idempotencyKey: ctx.idempotencyKey ?? null },
+      );
+    }
+  }
+
+  if (!res.body) {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new DesktopAPIError(
+        res.status,
+        "response_too_large",
+        `Response body exceeds ${maxBytes} byte limit (${buf.byteLength} bytes).`,
+        { detail: { max_bytes: maxBytes, received_bytes: buf.byteLength }, idempotencyKey: ctx.idempotencyKey ?? null },
+      );
+    }
+    return buf;
+  }
+
+  const reader = res.body.getReader();
+  /** @type {Uint8Array[]} */
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel("response_too_large").catch(() => {});
+        throw new DesktopAPIError(
+          res.status,
+          "response_too_large",
+          `Response body exceeds ${maxBytes} byte limit (stopped after ${total} bytes).`,
+          { detail: { max_bytes: maxBytes, received_bytes: total }, idempotencyKey: ctx.idempotencyKey ?? null },
+        );
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (chunks.length === 0) return new Uint8Array(0);
+  if (chunks.length === 1) return chunks[0];
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
 const INSPECT_CUSTOM = Symbol.for("nodejs.util.inspect.custom");
 
 export class CathedralHTTPClient {
@@ -325,6 +400,8 @@ export class CathedralHTTPClient {
    *   unsealedOptOut?: boolean,
    *   allowInsecureHttp?: boolean,
    *   timeoutMs?: number,
+   *   maxResponseBytes?: number,
+   *   maxErrorBytes?: number,
    *   userAgent?: string,
    *   fetchImpl?: typeof fetch,
    * }} [options]
@@ -338,6 +415,14 @@ export class CathedralHTTPClient {
     this.unsealedOptOut = Boolean(options.unsealedOptOut);
     this.allowInsecureHttp = Boolean(options.allowInsecureHttp);
     this.timeoutMs = options.timeoutMs ?? 60_000;
+    this.maxResponseBytes =
+      typeof options.maxResponseBytes === "number" && Number.isFinite(options.maxResponseBytes) && options.maxResponseBytes > 0
+        ? Math.floor(options.maxResponseBytes)
+        : DEFAULT_MAX_RESPONSE_BYTES;
+    this.maxErrorBytes =
+      typeof options.maxErrorBytes === "number" && Number.isFinite(options.maxErrorBytes) && options.maxErrorBytes > 0
+        ? Math.floor(options.maxErrorBytes)
+        : DEFAULT_MAX_ERROR_BYTES;
     this.userAgent = options.userAgent ?? USER_AGENT;
     this._fetch = options.fetchImpl ?? globalThis.fetch;
   }
@@ -365,6 +450,8 @@ export class CathedralHTTPClient {
    *   headers?: Record<string, string>,
    *   idempotencyKey?: string,
    *   timeoutMs?: number,
+   *   maxResponseBytes?: number,
+   *   maxErrorBytes?: number,
    *   retryOnTransient?: boolean,
    *   maxRetries?: number,
    *   isInput?: boolean,
@@ -438,6 +525,7 @@ export class CathedralHTTPClient {
 
         // Explicitly refuse redirects so Authorization is never forwarded to another origin.
         if (res.status >= 300 && res.status < 400) {
+          await res.body?.cancel("unexpected_redirect").catch(() => {});
           const location = res.headers.get("location") ?? "(no Location header)";
           throw new DesktopAPIError(
             res.status,
@@ -447,8 +535,14 @@ export class CathedralHTTPClient {
           );
         }
 
-        const raw = new Uint8Array(await res.arrayBuffer());
-        if (res.status >= 200 && res.status < 300) {
+        const isSuccess = res.status >= 200 && res.status < 300;
+        const maxBytes = isSuccess
+          ? (options.maxResponseBytes ?? this.maxResponseBytes)
+          : (options.maxErrorBytes ?? this.maxErrorBytes);
+        const raw = await readBoundedBody(res, maxBytes, {
+          idempotencyKey: options.idempotencyKey ?? null,
+        });
+        if (isSuccess) {
           return { status: res.status, body: raw, headers: res.headers };
         }
 

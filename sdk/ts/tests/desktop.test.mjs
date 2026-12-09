@@ -469,3 +469,44 @@ test("Safe failure semantics: DesktopInputUncertainError is NEVER auto-retried (
     }
   }
 });
+
+test("404 exec fallback skips DesktopInputUncertainError when input_sent is true", async () => {
+  const mock = await startMockServer();
+  mock.state.inputFailure = {
+    status: 404,
+    body: {
+      detail: {
+        error: "desktop_input_failed",
+        message: "sandbox vanished after input dispatch",
+        input_sent: true,
+        actions_executed: 1,
+      },
+    },
+  };
+  try {
+    const d = Desktop.connect("sb-test-001", {
+      apiKey: "cc_test_key",
+      apiBase: mock.baseUrl,
+      transport: "auto",
+    });
+
+    await assert.rejects(
+      () => d.batch([{ type: "click", x: 50, y: 60 }]),
+      (err) => {
+        assert.ok(err instanceof DesktopInputUncertainError);
+        assert.equal(err.statusCode, 404);
+        assert.equal(err.inputSent, true);
+        assert.equal(err.actionsExecuted, 1);
+        return true;
+      },
+    );
+
+    const nativeCalls = mock.state.requests.filter((r) => r.path.endsWith("/desktop/input"));
+    const execCalls = mock.state.requests.filter((r) => r.path.endsWith("/exec"));
+    assert.equal(nativeCalls.length, 1);
+    assert.equal(execCalls.length, 0, "404 DesktopInputUncertainError must never fall back to /exec and re-run input");
+    assert.notEqual(d.activeTransport, "exec");
+  } finally {
+    await mock.close();
+  }
+});

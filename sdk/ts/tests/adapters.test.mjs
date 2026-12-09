@@ -164,3 +164,75 @@ test("OpenAIComputerAdapter handles actions and enforces pending_safety_checks a
     await mock.close();
   }
 });
+
+test("AnthropicComputerAdapter.handleTurn does not duplicate tool_result ids when trailing screenshot fails", async () => {
+  const mock = await startMockServer();
+  mock.state.omitBatchScreenshot = true;
+  mock.state.screenshotFailure = {
+    status: 409,
+    body: {
+      detail: {
+        error: "desktop_human_in_control",
+        message: "human took over before screenshot",
+        holder: "user-42",
+        lease_id: "lease-1",
+      },
+    },
+  };
+  try {
+    const d = Desktop.connect("sb-test-001", { apiKey: "cc_test_key", apiBase: mock.baseUrl });
+    const adapter = new AnthropicComputerAdapter(d, { settleMs: 0 });
+
+    const results = await adapter.handleTurn([
+      { id: "tu_a", name: "computer", input: { action: "left_click", coordinate: [100, 120] } },
+      { id: "tu_b", name: "computer", input: { action: "screenshot" } },
+    ]);
+
+    assert.equal(results.length, 2, "Must emit exactly one tool_result per tool_use");
+    assert.deepEqual(
+      results.map((r) => r.tool_use_id),
+      ["tu_a", "tu_b"],
+      "tool_use_id values must be unique and in order",
+    );
+    assert.notEqual(results[0].is_error, true, "Executed click must not be falsely reported as failed");
+    assert.equal(results[1].is_error, true, "Failed trailing screenshot must report is_error");
+    assert.match(results[1].content[0].text, /human took over before screenshot/);
+
+    assert.equal(mock.state.requests.filter((r) => r.path.endsWith("/desktop/input")).length, 1);
+    assert.equal(mock.state.requests.filter((r) => r.path.endsWith("/desktop/screenshot")).length, 1);
+  } finally {
+    await mock.close();
+  }
+});
+
+test("AnthropicComputerAdapter.handleTurn all-or-nothing preflight sends 0 calls on malformed turn", async () => {
+  const mock = await startMockServer();
+  try {
+    const d = Desktop.connect("sb-test-001", { apiKey: "cc_test_key", apiBase: mock.baseUrl });
+    const adapter = new AnthropicComputerAdapter(d, { settleMs: 0 });
+
+    // [left_click, bogus]: must fail preflight with 0 HTTP requests sent.
+    const results = await adapter.handleTurn([
+      { id: "tu_click", name: "computer", input: { action: "left_click", coordinate: [50, 60] } },
+      { id: "tu_bogus", name: "computer", input: { action: "bogus" } },
+    ]);
+    assert.equal(results.length, 2);
+    assert.deepEqual(results.map((r) => r.tool_use_id), ["tu_click", "tu_bogus"]);
+    assert.equal(results[0].is_error, true);
+    assert.equal(results[1].is_error, true);
+    assert.match(results[0].content[0].text, /Unsupported Anthropic computer action: bogus/);
+    assert.equal(mock.state.requests.length, 0, "Malformed turn must send zero network/batch calls");
+
+    // [left_click, mouse_move without coordinate]: also rejected in preflight with 0 requests.
+    const missingCoordResults = await adapter.handleTurn([
+      { id: "tu_click_2", name: "computer", input: { action: "left_click", coordinate: [10, 20] } },
+      { id: "tu_move_bad", name: "computer", input: { action: "mouse_move" } },
+    ]);
+    assert.equal(missingCoordResults.length, 2);
+    assert.equal(missingCoordResults[0].is_error, true);
+    assert.equal(missingCoordResults[1].is_error, true);
+    assert.equal(mock.state.requests.length, 0, "Missing coordinate in later action must send zero calls");
+  } finally {
+    await mock.close();
+  }
+});

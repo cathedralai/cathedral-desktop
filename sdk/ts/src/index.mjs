@@ -6,6 +6,8 @@ export {
   CathedralHTTPClient,
   CLIENT_HEADER,
   DEFAULT_API_BASE,
+  DEFAULT_MAX_ERROR_BYTES,
+  DEFAULT_MAX_RESPONSE_BYTES,
   newIdempotencyKey,
   resolveCredentials,
   SDK_VERSION,

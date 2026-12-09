@@ -8,6 +8,8 @@ import util from "node:util";
 
 import {
   CathedralHTTPClient,
+  DEFAULT_MAX_ERROR_BYTES,
+  DEFAULT_MAX_RESPONSE_BYTES,
   DesktopAPIError,
   DesktopAuthError,
   DesktopSoldOutError,
@@ -168,5 +170,123 @@ test("resolveCredentials enforces chmod 600 on CATHEDRAL_KEY_FILE", () => {
       else process.env[k] = v;
     }
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("CathedralHTTPClient rejects oversized 2xx and error responses without unbounded buffering", async () => {
+  // 1. Oversized 2xx response rejected via Content-Length header up front.
+  {
+    let bodyRead = false;
+    let bodyCanceled = false;
+    const fakeFetch = async () =>
+      new Response(
+        new ReadableStream(
+          {
+            pull() {
+              bodyRead = true;
+            },
+            cancel() {
+              bodyCanceled = true;
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+        {
+          status: 200,
+          headers: { "Content-Length": String(DEFAULT_MAX_RESPONSE_BYTES + 1) },
+        },
+      );
+    const client = new CathedralHTTPClient({
+      apiKey: "cc_test",
+      apiBase: "https://cathedral.computer",
+      fetchImpl: fakeFetch,
+    });
+    await assert.rejects(
+      () => client.requestRaw("GET", "/v1/sandboxes/sb-1/desktop/screenshot"),
+      (err) => {
+        assert.ok(err instanceof DesktopAPIError);
+        assert.equal(err.code, "response_too_large");
+        assert.match(err.message, /Content-Length/);
+        return true;
+      },
+    );
+    assert.equal(bodyRead, false, "Oversized Content-Length should be rejected before reading stream");
+    assert.equal(bodyCanceled, true, "Oversized Content-Length should cancel underlying stream");
+  }
+
+  // 2. Oversized streamed 2xx response without Content-Length aborts early once cap is crossed.
+  {
+    let chunksSent = 0;
+    const chunk = new Uint8Array(1024 * 1024); // 1 MiB reused chunk
+    const fakeFetch = async () =>
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            chunksSent += 1;
+            if (chunksSent > 30) {
+              controller.close();
+              return;
+            }
+            controller.enqueue(chunk);
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "image/png" } },
+      );
+    const client = new CathedralHTTPClient({
+      apiKey: "cc_test",
+      apiBase: "https://cathedral.computer",
+      fetchImpl: fakeFetch,
+    });
+    await assert.rejects(
+      () => client.requestRaw("GET", "/v1/sandboxes/sb-1/desktop/screenshot"),
+      (err) => {
+        assert.ok(err instanceof DesktopAPIError);
+        assert.equal(err.code, "response_too_large");
+        return true;
+      },
+    );
+    assert.ok(
+      chunksSent <= 22,
+      `Expected stream to cancel right after crossing 20 MiB cap, pulled ${chunksSent} chunks`,
+    );
+  }
+
+  // 3. Oversized error body rejected at the tighter 1 MiB error cap.
+  {
+    const chunk = new Uint8Array(256 * 1024); // 256 KiB
+    let chunksSent = 0;
+    const fakeFetch = async () =>
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            chunksSent += 1;
+            if (chunksSent > 10) {
+              controller.close();
+              return;
+            }
+            controller.enqueue(chunk);
+          },
+        }),
+        { status: 500, headers: { "Content-Type": "text/plain" } },
+      );
+    const client = new CathedralHTTPClient({
+      apiKey: "cc_test",
+      apiBase: "https://cathedral.computer",
+      fetchImpl: fakeFetch,
+    });
+    assert.equal(client.maxErrorBytes, DEFAULT_MAX_ERROR_BYTES);
+    await assert.rejects(
+      () => client.requestRaw("GET", "/v1/sandboxes/sb-1/desktop/screenshot"),
+      (err) => {
+        assert.ok(err instanceof DesktopAPIError);
+        assert.equal(err.statusCode, 500);
+        assert.equal(err.code, "response_too_large");
+        return true;
+      },
+    );
+    assert.ok(
+      chunksSent <= 6,
+      `Expected oversized error stream to cancel right after crossing 1 MiB cap, pulled ${chunksSent} chunks`,
+    );
   }
 });

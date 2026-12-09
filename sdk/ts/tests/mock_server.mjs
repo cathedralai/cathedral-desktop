@@ -20,6 +20,8 @@ export async function startMockServer() {
     requests: [],
     nativeMode: "ok", // "ok" | "disabled_503" | "not_found_404"
     inputFailure: null, // null | { status: number, body: object }
+    screenshotFailure: null, // null | { status: number, body: object }
+    omitBatchScreenshot: false,
     humanInControl: false,
     holder: null,
     leaseId: null,
@@ -221,6 +223,10 @@ export async function startMockServer() {
         });
         return;
       }
+      if (state.screenshotFailure) {
+        sendJson(state.screenshotFailure.status, state.screenshotFailure.body);
+        return;
+      }
       const fmt = url.searchParams.get("format") === "jpeg" ? "jpeg" : "png";
       const rid = nextReceipt();
       const bytes = fmt === "jpeg" ? TINY_JPEG : TINY_PNG;
@@ -301,7 +307,7 @@ export async function startMockServer() {
           }
         }
       }
-      const includeShot = Boolean(jsonBody?.include_screenshot);
+      const includeShot = Boolean(jsonBody?.include_screenshot) && !state.omitBatchScreenshot;
       const fmt = jsonBody?.screenshot_format === "jpeg" ? "jpeg" : "png";
       const bytes = fmt === "jpeg" ? TINY_JPEG : TINY_PNG;
       sendJson(200, {

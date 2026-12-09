@@ -37,6 +37,17 @@ function parseCoordPair(coord) {
   return null;
 }
 
+/**
+ * @param {unknown} err
+ * @returns {string}
+ */
+function formatAdapterError(err) {
+  if (err instanceof DesktopInputUncertainError) {
+    return `Uncertain desktop input failure (${err.actionsExecuted} actions may have executed): ${err.apiMessage}. Take a screenshot to inspect state before retrying.`;
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
 export class AnthropicComputerAdapter {
   /**
    * @param {import("./desktop.mjs").Desktop} desktop
@@ -215,77 +226,115 @@ export class AnthropicComputerAdapter {
         content,
       };
     } catch (err) {
-      const msg = err instanceof DesktopInputUncertainError
-        ? `Uncertain desktop input failure (${err.actionsExecuted} actions may have executed): ${err.apiMessage}. Take a screenshot to inspect state before retrying.`
-        : err instanceof Error
-          ? err.message
-          : String(err);
       return {
         type: "tool_result",
         tool_use_id: toolUseId,
         is_error: true,
-        content: [{ type: "text", text: msg }],
+        content: [{ type: "text", text: formatAdapterError(err) }],
       };
     }
   }
 
   /**
    * Handle a list of Anthropic tool_use blocks from one model turn.
-   * Consecutive GUI actions (+ an optional trailing screenshot) are fused into a single
-   * Desktop.batch(..., { includeScreenshot: true }) call to cut round trips.
+   * All actions are validated/mapped up front (all-or-nothing preflight) before any
+   * request is sent. Consecutive GUI actions (+ an optional trailing screenshot) are
+   * fused into a single Desktop.batch(..., { includeScreenshot: true }) call.
    *
    * @param {Array<{ id: string, name?: string, input?: Record<string, any> }>} toolUses
    */
   async handleTurn(toolUses) {
+    if (!toolUses || toolUses.length === 0) {
+      return [];
+    }
+
+    // All-or-nothing preflight: map and validate every action before sending any call.
+    /** @type {Array<{ toolUse: any, id: string, actionName: string, action: import("./models.d.ts").DesktopAction | null }>} */
+    const planned = [];
+    try {
+      for (const tu of toolUses) {
+        const inp = tu.input ?? {};
+        const actionName = String(inp.action ?? "");
+        const mapped = this._toDesktopAction(actionName, inp);
+        planned.push({
+          toolUse: tu,
+          id: String(tu.id),
+          actionName,
+          action: mapped,
+        });
+      }
+    } catch (err) {
+      const msg = formatAdapterError(err);
+      return toolUses.map((tu) => ({
+        type: "tool_result",
+        tool_use_id: String(tu.id),
+        is_error: true,
+        content: [{ type: "text", text: msg }],
+      }));
+    }
+
     /** @type {any[]} */
     const results = [];
+    /**
+     * @param {number} startIndex
+     * @param {string} msg
+     */
+    const failRemaining = (startIndex, msg) => {
+      for (let r = startIndex; r < planned.length; r++) {
+        results.push({
+          type: "tool_result",
+          tool_use_id: planned[r].id,
+          is_error: true,
+          content: [{ type: "text", text: msg }],
+        });
+      }
+    };
+
     let i = 0;
+    while (i < planned.length) {
+      const item = planned[i];
 
-    while (i < toolUses.length) {
-      const tu = toolUses[i];
-      const inp = tu.input ?? {};
-      const actionName = String(inp.action ?? "");
-
-      if (actionName === "screenshot" || actionName === "cursor_position") {
-        results.push(await this.handle(tu));
+      if (item.actionName === "screenshot" || item.actionName === "cursor_position") {
+        const singleRes = await this.handle(item.toolUse);
+        results.push(singleRes);
         i += 1;
+        if (singleRes.is_error) {
+          const first = singleRes.content?.[0];
+          const msg = first && "text" in first ? first.text : "Desktop action failed.";
+          failRemaining(i, msg);
+          break;
+        }
         continue;
       }
 
-      // Collect consecutive batchable GUI actions.
-      /** @type {Array<{ toolUse: any, action: import("./models.d.ts").DesktopAction }>} */
+      // Collect consecutive batchable GUI actions + optional trailing screenshot.
+      /** @type {Array<{ toolUse: any, id: string, action: import("./models.d.ts").DesktopAction }>} */
       const group = [];
       let trailingShotToolUse = null;
 
-      while (i < toolUses.length) {
-        const cur = toolUses[i];
-        const curActionName = String(cur.input?.action ?? "");
-        if (curActionName === "screenshot") {
-          trailingShotToolUse = cur;
+      while (i < planned.length) {
+        const cur = planned[i];
+        if (cur.actionName === "screenshot") {
+          trailingShotToolUse = cur.toolUse;
           i += 1;
           break;
         }
-        if (curActionName === "cursor_position") {
+        if (cur.actionName === "cursor_position") {
           break;
         }
-        try {
-          const mapped = this._toDesktopAction(curActionName, cur.input ?? {});
-          if (!mapped) break;
-          group.push({ toolUse: cur, action: mapped });
-          i += 1;
-        } catch {
-          if (group.length === 0) {
-            results.push(await this.handle(cur));
-            i += 1;
-          }
-          break;
-        }
+        const action = cur.actionName === "left_click_drag"
+          ? this._toDesktopAction(cur.actionName, cur.toolUse.input ?? {})
+          : cur.action;
+        if (!action) break;
+        group.push({ toolUse: cur.toolUse, id: cur.id, action });
+        i += 1;
       }
 
       if (group.length === 0) continue;
 
+      let res;
       try {
-        const res = await this.desktop.batch(
+        res = await this.desktop.batch(
           group.map((g) => g.action),
           {
             coordinateSpace: this.displaySize,
@@ -296,41 +345,12 @@ export class AnthropicComputerAdapter {
             settleMs: this.settleMs,
           },
         );
-        if (res.cursor) this._lastCursor = res.cursor;
-
-        for (let k = 0; k < group.length; k++) {
-          const isLast = k === group.length - 1 && !trailingShotToolUse;
-          results.push({
-            type: "tool_result",
-            tool_use_id: String(group[k].toolUse.id),
-            content:
-              isLast && res.screenshot
-                ? [anthropicImageBlock(res.screenshot)]
-                : [{ type: "text", text: `ok (batched ${k + 1}/${group.length})` }],
-          });
-        }
-        if (trailingShotToolUse) {
-          const shot = res.screenshot ?? (await this.desktop.screenshot({
-            format: this.screenshotFormat,
-            quality: this.screenshotQuality,
-            scale: this.screenshotScale,
-          }));
-          results.push({
-            type: "tool_result",
-            tool_use_id: String(trailingShotToolUse.id),
-            content: [anthropicImageBlock(shot)],
-          });
-        }
       } catch (err) {
-        const msg = err instanceof DesktopInputUncertainError
-          ? `Uncertain desktop input failure (${err.actionsExecuted} actions may have executed): ${err.apiMessage}. Take a screenshot to inspect state before retrying.`
-          : err instanceof Error
-            ? err.message
-            : String(err);
-        for (const item of group) {
+        const msg = formatAdapterError(err);
+        for (const g of group) {
           results.push({
             type: "tool_result",
-            tool_use_id: String(item.toolUse.id),
+            tool_use_id: g.id,
             is_error: true,
             content: [{ type: "text", text: msg }],
           });
@@ -342,6 +362,55 @@ export class AnthropicComputerAdapter {
             is_error: true,
             content: [{ type: "text", text: msg }],
           });
+        }
+        failRemaining(i, msg);
+        break;
+      }
+
+      if (res.cursor) this._lastCursor = res.cursor;
+
+      for (let k = 0; k < group.length; k++) {
+        const isLast = k === group.length - 1 && !trailingShotToolUse;
+        results.push({
+          type: "tool_result",
+          tool_use_id: group[k].id,
+          content:
+            isLast && res.screenshot
+              ? [anthropicImageBlock(res.screenshot)]
+              : [{ type: "text", text: `ok (batched ${k + 1}/${group.length})` }],
+        });
+      }
+
+      if (trailingShotToolUse) {
+        if (res.screenshot) {
+          results.push({
+            type: "tool_result",
+            tool_use_id: String(trailingShotToolUse.id),
+            content: [anthropicImageBlock(res.screenshot)],
+          });
+        } else {
+          try {
+            const shot = await this.desktop.screenshot({
+              format: this.screenshotFormat,
+              quality: this.screenshotQuality,
+              scale: this.screenshotScale,
+            });
+            results.push({
+              type: "tool_result",
+              tool_use_id: String(trailingShotToolUse.id),
+              content: [anthropicImageBlock(shot)],
+            });
+          } catch (err) {
+            const msg = formatAdapterError(err);
+            results.push({
+              type: "tool_result",
+              tool_use_id: String(trailingShotToolUse.id),
+              is_error: true,
+              content: [{ type: "text", text: msg }],
+            });
+            failRemaining(i, msg);
+            break;
+          }
         }
       }
     }
