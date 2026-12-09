@@ -31,6 +31,7 @@ RUN apt-get update \
 COPY --chmod=755 ${CUA_DRIVER_BIN} /usr/local/bin/cua-driver
 
 RUN test -x /usr/local/bin/cua-driver \
+ && /usr/local/bin/cua-driver --version \
  && test -x /usr/local/bin/desktop-up \
  && command -v xdotool >/dev/null \
  && command -v scrot >/dev/null

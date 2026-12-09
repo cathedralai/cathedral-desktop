@@ -143,9 +143,9 @@ docker exec "$NAME" env \
 import json, sys
 doc = json.loads(sys.argv[1])
 assert doc.get("ok") is True, f"doctor not ok: {doc}"
-by_name = {p["name"]: p for p in doc.get("probes", [])}
-assert by_name.get("display server", {}).get("status") == "ok", f"display probe: {by_name}"
-assert by_name.get("AT-SPI", {}).get("status") == "ok", f"AT-SPI probe: {by_name}"
+by_label = {p["label"]: p for p in doc.get("probes", [])}
+assert by_label.get("display server", {}).get("status") == "ok", f"display probe: {by_label}"
+assert by_label.get("AT-SPI", {}).get("status") == "ok", f"AT-SPI probe: {by_label}"
 print("OK: cua-driver doctor reports display server and AT-SPI ok")
 PY
 
