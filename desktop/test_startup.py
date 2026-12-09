@@ -225,6 +225,60 @@ os.waitpid(p, 0)
             self.assertEqual(code, 2, bad)
             self.assertIn("--web-listen must be an address", err)
 
+    def parse_desktop_up(self, *args, env=None):
+        """Parse desktop-up flags/env and return (returncode, dict-of-vars or stderr)."""
+        source = (HERE / "desktop-up").read_text()
+        head = source[:source.index('if [ "$SERVER" = tigervnc ] && ! command -v Xtigervnc')]
+        script = (
+            head
+            + "\nprintf 'TUNNEL=%s\\nVNC_AUTH=%s\\nWEB_LISTEN=%s\\nWEB_SRC=%s\\n' "
+              '"$TUNNEL" "$VNC_AUTH" "$WEB_LISTEN" "$WEB_SRC"\n'
+        )
+        done = subprocess.run(["bash", "-c", script, "desktop-up", *args], env={**os.environ, **(env or {})},
+                              capture_output=True, text=True, timeout=5)
+        if done.returncode != 0:
+            return done.returncode, done.stderr
+        return 0, dict(line.split("=", 1) for line in done.stdout.splitlines() if "=" in line)
+
+    def test_desktop_no_tunnel_env_overrides_tunnel_cmd_and_binds_loopback(self):
+        for val in ("1", "true", "TRUE", "yes", "YES"):
+            code, vals = self.parse_desktop_up("--tunnel", "--foreground", env={"DESKTOP_NO_TUNNEL": val})
+            self.assertEqual(code, 0, val)
+            self.assertEqual(vals, {
+                "TUNNEL": "0",
+                "VNC_AUTH": "none",
+                "WEB_LISTEN": "127.0.0.1",
+                "WEB_SRC": "127.0.0.1:6080",
+            }, val)
+        pool = ["websockify", "--web", "/opt/desktop/web", "127.0.0.1:6080", "localhost:5901"]
+        self.assertEqual(self.websockify_argv("--tunnel", "--foreground", env={"DESKTOP_NO_TUNNEL": "1"}), (0, pool))
+
+    def test_desktop_no_tunnel_allows_explicit_vnc_auth_and_web_listen_overrides(self):
+        code, vals = self.parse_desktop_up(
+            "--tunnel", "--foreground", "--vnc-auth", "password", "--web-listen", "[::1]",
+            env={"DESKTOP_NO_TUNNEL": "1"},
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(vals, {
+            "TUNNEL": "0",
+            "VNC_AUTH": "password",
+            "WEB_LISTEN": "[::1]",
+            "WEB_SRC": "[::1]:6080",
+        })
+
+    def test_no_tunnel_flag_disables_tunnel_and_default_keeps_tunnel_unchanged(self):
+        code, vals = self.parse_desktop_up("--tunnel", "--no-tunnel", "--foreground")
+        self.assertEqual(code, 0)
+        self.assertEqual(vals["TUNNEL"], "0")
+        self.assertEqual(vals["VNC_AUTH"], "none")
+        self.assertEqual(vals["WEB_LISTEN"], "127.0.0.1")
+        for off in ("", "0", "false"):
+            code, vals = self.parse_desktop_up("--tunnel", "--foreground", env={"DESKTOP_NO_TUNNEL": off})
+            self.assertEqual(code, 0, off)
+            self.assertEqual(vals["TUNNEL"], "1", off)
+            self.assertEqual(vals["VNC_AUTH"], "password", off)
+            self.assertEqual(vals["WEB_LISTEN"], "", off)
+
     def test_sigterm_after_ready_stops_children_and_removes_link(self):
         self.link()
         harness = '''

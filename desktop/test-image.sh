@@ -60,6 +60,18 @@ test "$(timeout 90 docker wait "$name")" = 1
 assert_failed "$name"
 echo 'Offline tunnel refusal check passed'
 
+# With DESKTOP_NO_TUNNEL=1, the declared CMD skips cloudflared completely, binds loopback 6080,
+# uses no VNC password, and becomes ready even with --network none.
+name="desktop-port-link-$RANDOM"
+NAMES+=("$name")
+"${RUN[@]}" -e DESKTOP_NO_TUNNEL=1 --name "$name" "$IMAGE" >/dev/null
+wait_ready "$name"
+if docker exec "$name" pgrep -x cloudflared >/dev/null; then echo 'cloudflared started despite DESKTOP_NO_TUNNEL=1' >&2; exit 1; fi
+docker exec "$name" sh -c 'test ! -e /work/vnc-password && test ! -e /work/desktop.json && test ! -e /work/desktop-url.txt'
+test "$(docker exec "$name" curl -s -o /dev/null -m 5 -w '%{http_code}' http://127.0.0.1:6080/)" = 200
+docker exec "$name" xdpyinfo -display :1 >/dev/null
+echo 'DESKTOP_NO_TUNNEL=1 offline port-link check passed'
+
 # The current service overrides CMD and still starts the desktop through exec.
 name="desktop-legacy-$RANDOM"
 NAMES+=("$name")

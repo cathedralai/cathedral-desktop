@@ -2,6 +2,8 @@
 # Start the virtual desktop: display :1 (TigerVNC by default), openbox, tint2, a VNC server on
 # 5901 (localhost only), the branded noVNC page on 6080 and, with --tunnel, a cloudflared quick tunnel.
 # Flags: --tunnel      public URL written to /work/desktop-url.txt (password rides in the URL fragment)
+#        --no-tunnel   disable cloudflared quick tunnel even if --tunnel was given (also DESKTOP_NO_TUNNEL=1).
+#                      Defaults --vnc-auth none and --web-listen 127.0.0.1 for Cathedral's private port-6080 link.
 #        --room ID     sandbox id shown on the page and written to /work/desktop.json
 #        --res WxH     screen size (default 1280x800)
 #        --restart     restart the window manager, panel, compositor, VNC and web server (keeps the display, apps, tunnel)
@@ -32,24 +34,34 @@
 #        --foreground  exclusive image startup: check readiness and supervise the desktop
 # VNC password: $VNC_PASSWORD, else generated once into /work/vnc-password (0600).
 set -u
-TUNNEL=0; FG=0; RESTART=0; ROOM="${DESKTOP_ROOM:-}"; RES="${DESKTOP_RES:-1280x800}"; VNC_AUTH="${DESKTOP_VNC_AUTH:-password}"
+TUNNEL=0; NO_TUNNEL=0; FG=0; RESTART=0; ROOM="${DESKTOP_ROOM:-}"; RES="${DESKTOP_RES:-1280x800}"
+VNC_AUTH_SET=0; VNC_AUTH="${DESKTOP_VNC_AUTH:-}"; [ -n "$VNC_AUTH" ] && VNC_AUTH_SET=1
 WALL="${DESKTOP_WALLPAPER:-}"; SERVER="${DESKTOP_SERVER:-tigervnc}"; COMP="${DESKTOP_COMPOSITOR:-}"
-WEB_LISTEN="${DESKTOP_WEB_LISTEN:-}"
+WEB_LISTEN_SET=0; WEB_LISTEN="${DESKTOP_WEB_LISTEN:-}"; [ -n "$WEB_LISTEN" ] && WEB_LISTEN_SET=1
+case "${DESKTOP_NO_TUNNEL:-}" in 1|true|TRUE|yes|YES) NO_TUNNEL=1 ;; esac
 while [ $# -gt 0 ]; do
   case "$1" in
     --tunnel) TUNNEL=1 ;;
+    --no-tunnel) NO_TUNNEL=1; TUNNEL=0 ;;
     --foreground) FG=1 ;;
     --restart) RESTART=1 ;;
     --room) ROOM="$2"; shift ;;
-    --vnc-auth) VNC_AUTH="$2"; shift ;;
+    --vnc-auth) VNC_AUTH="$2"; VNC_AUTH_SET=1; shift ;;
     --server) SERVER="$2"; shift ;;
     --res) RES="$2"; shift ;;
     --wallpaper) WALL="$2"; shift ;;
     --compositor) COMP="$2"; shift ;;
-    --web-listen) WEB_LISTEN="$2"; shift ;;
+    --web-listen) WEB_LISTEN="$2"; WEB_LISTEN_SET=1; shift ;;
   esac
   shift
 done
+if [ "$NO_TUNNEL" = 1 ]; then
+  # Private port-6080 mode (Toby 23893): no cloudflared, loopback-only 6080, RFB auth none unless overridden.
+  TUNNEL=0
+  [ "$VNC_AUTH_SET" = 0 ] && VNC_AUTH=none
+  [ "$WEB_LISTEN_SET" = 0 ] && WEB_LISTEN=127.0.0.1
+fi
+[ -n "$VNC_AUTH" ] || VNC_AUTH=password
 case "$SERVER" in tigervnc|x11vnc|kasm) ;; *) echo "desktop-up: --server must be tigervnc, x11vnc or kasm" >&2; exit 2 ;; esac
 case "$COMP" in ''|none|picom) ;; *) echo "desktop-up: --compositor must be none or picom" >&2; exit 2 ;; esac
 # websockify takes its source as [ADDR:]PORT: a bare port is every address (the default, unchanged).
