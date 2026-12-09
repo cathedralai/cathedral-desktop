@@ -1,0 +1,127 @@
+import assert from "node:assert/strict";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import util from "node:util";
+
+import {
+  CathedralHTTPClient,
+  DesktopAPIError,
+  DesktopAuthError,
+  DesktopSoldOutError,
+  resolveCredentials,
+  USER_AGENT,
+} from "../src/index.mjs";
+import { startMockServer } from "./mock_server.mjs";
+
+test("CathedralHTTPClient never follows redirects and never leaks Authorization header", async () => {
+  const mock = await startMockServer();
+  let trapHits = 0;
+  const trap = http.createServer((req, res) => {
+    trapHits += 1;
+    res.writeHead(200);
+    res.end("leaked");
+  });
+  await new Promise((resolve) => trap.listen(0, "127.0.0.1", resolve));
+  const trapAddr = trap.address();
+  mock.state.redirectTarget = `http://127.0.0.1:${trapAddr.port}/steal`;
+
+  try {
+    const client = new CathedralHTTPClient({
+      apiKey: "cc_secret_do_not_leak_12345",
+      apiBase: mock.baseUrl,
+    });
+    await assert.rejects(
+      () => client.requestJson("GET", "/v1/redirect-test"),
+      (err) => {
+        assert.ok(err instanceof DesktopAPIError);
+        assert.equal(err.statusCode, 302);
+        assert.equal(err.code, "unexpected_redirect");
+        assert.ok(!err.message.includes("cc_secret_do_not_leak_12345"));
+        return true;
+      },
+    );
+    assert.equal(trapHits, 0, "Redirect target must never receive a request or Authorization header");
+  } finally {
+    await new Promise((resolve) => trap.close(resolve));
+    await mock.close();
+  }
+});
+
+test("CathedralHTTPClient never prints, serializes, or leaks API keys in errors", async () => {
+  const mock = await startMockServer();
+  const secret = "cc_live_super_secret_token_987654";
+  try {
+    const client = new CathedralHTTPClient({
+      apiKey: secret,
+      apiBase: mock.baseUrl,
+      unsealedOptOut: true,
+    });
+    assert.ok(!String(client).includes(secret));
+    assert.ok(!JSON.stringify(client).includes(secret));
+    assert.ok(!util.inspect(client).includes(secret));
+
+    await assert.rejects(
+      () => client.requestJson("GET", "/v1/echo-secret-error"),
+      (err) => {
+        assert.ok(err instanceof DesktopAPIError);
+        assert.ok(!err.message.includes(secret), "Error message must redact API key");
+        assert.ok(err.message.includes("[REDACTED]"));
+        return true;
+      },
+    );
+
+    const req = mock.state.requests[0];
+    assert.equal(req.headers.authorization, `Bearer ${secret}`);
+    assert.equal(req.headers["user-agent"], USER_AGENT);
+    assert.equal(req.headers["x-cathedral-unsealed"], "1");
+  } finally {
+    await mock.close();
+  }
+});
+
+test("CathedralHTTPClient classifies 401 and 503 sold_out cleanly", async () => {
+  const mock = await startMockServer();
+  try {
+    const client = new CathedralHTTPClient({ apiKey: "k", apiBase: mock.baseUrl });
+    await assert.rejects(() => client.requestJson("GET", "/v1/auth-fail"), DesktopAuthError);
+    await assert.rejects(() => client.requestJson("GET", "/v1/sold-out"), DesktopSoldOutError);
+  } finally {
+    await mock.close();
+  }
+});
+
+test("resolveCredentials enforces chmod 600 on CATHEDRAL_KEY_FILE", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cathedral-key-test-"));
+  const keyPath = join(dir, "cathedral.key");
+  const prevEnv = {
+    CATHEDRAL_API_KEY: process.env.CATHEDRAL_API_KEY,
+    CTCLI_API_KEY: process.env.CTCLI_API_KEY,
+    CATHEDRAL_KEY_FILE: process.env.CATHEDRAL_KEY_FILE,
+    CTCLI_CONFIG: process.env.CTCLI_CONFIG,
+  };
+  try {
+    delete process.env.CATHEDRAL_API_KEY;
+    delete process.env.CTCLI_API_KEY;
+    process.env.CTCLI_CONFIG = join(dir, "missing.json");
+    writeFileSync(keyPath, "cc_file_key_abc\n", "utf8");
+
+    if (process.platform !== "win32") {
+      chmodSync(keyPath, 0o644);
+      process.env.CATHEDRAL_KEY_FILE = keyPath;
+      assert.throws(() => resolveCredentials(), DesktopAuthError);
+
+      chmodSync(keyPath, 0o600);
+      const resolved = resolveCredentials();
+      assert.equal(resolved.apiKey, "cc_file_key_abc");
+    }
+  } finally {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,266 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import {
+  Desktop,
+  DesktopHumanInControlError,
+  DesktopInputUncertainError,
+  TRUST_NOTICE_RECEIPTS,
+  TRUST_NOTICE_VIEWER_PORT,
+  TRUST_NOTICE_VIEWER_TUNNEL,
+} from "../src/index.mjs";
+import { startMockServer, TINY_PNG } from "./mock_server.mjs";
+
+test("Desktop native mode covers full lifecycle, input helpers, receipts, viewerUrl, and delete", async () => {
+  const mock = await startMockServer();
+  const tmpDir = mkdtempSync(join(tmpdir(), "cathedral-ts-shot-"));
+  try {
+    const d = await Desktop.create({
+      size: "sealed-4x8",
+      maxSpendUsd: 0.25,
+      apiKey: "cc_test_key",
+      apiBase: mock.baseUrl,
+      waitPollMs: 10,
+    });
+    assert.equal(d.id, "sb-test-001");
+
+    const shot = await d.screenshot({ format: "png", scale: 50 });
+    assert.equal(d.activeTransport, "native");
+    assert.equal(shot.backend, "sway");
+    assert.equal(shot.width, 640);
+    assert.equal(shot.height, 400);
+    assert.equal(shot.desktopWidth, 1280);
+    assert.equal(shot.desktopHeight, 800);
+    assert.ok(shot.dataUrl.startsWith("data:image/png;base64,"));
+    assert.ok(shot.receiptId);
+
+    const outPath = join(tmpDir, "nested", "shot.png");
+    await shot.save(outPath);
+    assert.deepEqual(readFileSync(outPath), TINY_PNG);
+
+    const clickRes = await d.click(100, 200);
+    assert.equal(clickRes.actionsExecuted, 1);
+    assert.deepEqual(clickRes.cursor, [420, 210]);
+
+    await d.doubleClick(110, 210);
+    await d.type("hello cathedral", { delayMs: 0 });
+    await d.key("Return");
+    await d.scroll({ direction: "down", amount: 3 });
+    await d.drag({ startX: 10, startY: 20, endX: 300, endY: 250 });
+
+    const batchRes = await d.batch(
+      [
+        { type: "click", x: 50, y: 60 },
+        { type: "type", text: "hi" },
+      ],
+      { includeScreenshot: true, screenshotFormat: "jpeg", coordinateSpace: [640, 400] },
+    );
+    assert.equal(batchRes.actionsExecuted, 2);
+    assert.ok(batchRes.screenshot);
+    assert.equal(batchRes.screenshot.format, "jpeg");
+
+    const execRes = await d.run(["echo", "hi"]);
+    assert.equal(execRes.exitCode, 0);
+    assert.equal(execRes.stdout, "hello from exec\n");
+
+    const portViewer = await d.viewerUrl();
+    assert.equal(portViewer.mode, "port_6080");
+    assert.equal(portViewer.trustWarning, TRUST_NOTICE_VIEWER_PORT);
+
+    mock.state.port6080Enabled = false;
+    const tunnelViewer = await d.viewerUrl();
+    assert.equal(tunnelViewer.mode, "cloudflare_quick_tunnel");
+    assert.equal(tunnelViewer.url, mock.state.tunnelUrl);
+    assert.equal(tunnelViewer.trustWarning, TRUST_NOTICE_VIEWER_TUNNEL);
+
+    const report = await d.receipts({ verify: true, includeEvidence: true });
+    assert.equal(report.trustNotice, TRUST_NOTICE_RECEIPTS);
+    assert.ok(report.stepReceiptIds.length >= 8);
+    assert.equal(report.verification?.verified, true);
+    assert.equal(report.evidence?.tee, "amd_sev_snp");
+
+    const del = await d.delete({ pollIntervalMs: 10 });
+    assert.equal(del.deleted, true);
+    assert.equal(del.cleanupConfirmed, true);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+    await mock.close();
+  }
+});
+
+test("Desktop automatically falls back from native to receipted exec on 503 and 404", async () => {
+  for (const mode of ["disabled_503", "not_found_404"]) {
+    const mock = await startMockServer();
+    mock.state.nativeMode = mode;
+    try {
+      const d = Desktop.connect("sb-test-001", {
+        apiKey: "cc_test_key",
+        apiBase: mock.baseUrl,
+        transport: "auto",
+      });
+
+      const shot = await d.screenshot({ format: "png", scale: 80 });
+      assert.equal(d.activeTransport, "exec");
+      assert.equal(shot.backend, "x11-exec");
+      assert.ok(shot.receiptId);
+
+      const res = await d.batch(
+        [
+          { type: "click", x: 120, y: 80 },
+          { type: "type", text: "no $(shell) `injection`" },
+        ],
+        { includeScreenshot: true },
+      );
+      assert.equal(res.backend, "x11-exec");
+      assert.equal(res.actionsExecuted, 2);
+      assert.ok(res.screenshot);
+
+      // Verify native endpoint was probed once, then cached as unavailable so batch went straight to /exec.
+      const nativeCalls = mock.state.requests.filter((r) => r.path.includes("/desktop/"));
+      const execCalls = mock.state.requests.filter((r) => r.path.endsWith("/exec"));
+      assert.equal(nativeCalls.length, 1);
+      assert.equal(execCalls.length, 2);
+      // Payload must be in stdin JSON, never interpolated into argv.
+      assert.equal(execCalls[1].body.command[0], "python3");
+      assert.equal(execCalls[1].body.command[1], "-c");
+      const stdinPayload = JSON.parse(execCalls[1].body.stdin);
+      assert.equal(stdinPayload.actions[1].text, "no $(shell) `injection`");
+    } finally {
+      await mock.close();
+    }
+  }
+});
+
+test("Takeover 409 desktop_human_in_control refuses by default and pauses/resumes cleanly with waitOnTakeover", async () => {
+  const mock = await startMockServer();
+  try {
+    const d = Desktop.connect("sb-test-001", {
+      apiKey: "cc_test_key",
+      apiBase: mock.baseUrl,
+      takeoverPollMs: 20,
+      takeoverTimeoutMs: 2000,
+    });
+
+    const taken = await d.takeover({ ttlSeconds: 300, reason: "2FA prompt" });
+    assert.equal(taken.owner, "human");
+    assert.equal(taken.humanInControl, true);
+    assert.equal(taken.leaseId, "lease-human-1");
+
+    const cur = await d.controlStatus();
+    assert.equal(cur.humanInControl, true);
+
+    // Without waitOnTakeover, click raises DesktopHumanInControlError (inputSent === false).
+    await assert.rejects(
+      () => d.click(10, 20),
+      (err) => {
+        assert.ok(err instanceof DesktopHumanInControlError);
+        assert.equal(err.statusCode, 409);
+        assert.equal(err.code, "desktop_human_in_control");
+        assert.equal(err.inputSent, false);
+        assert.equal(err.leaseId, "lease-human-1");
+        return true;
+      },
+    );
+
+    // With waitOnTakeover: true, agent pauses on 409, invokes callback, and resumes after handback().
+    let pauseNotified = 0;
+    const handbackTimer = setTimeout(() => {
+      void d.handback({ leaseId: taken.leaseId, reason: "done" });
+    }, 60);
+
+    try {
+      const resumed = await d.withTakeoverWait(() => d.click(40, 50), {
+        pollIntervalMs: 20,
+        timeoutMs: 2000,
+        onHumanInControl: () => {
+          pauseNotified += 1;
+        },
+      });
+      assert.equal(pauseNotified, 1);
+      assert.equal(resumed.ok, true);
+      assert.equal(resumed.actionsExecuted, 1);
+    } finally {
+      clearTimeout(handbackTimer);
+    }
+
+    const after = await d.controlStatus();
+    assert.equal(after.owner, "agent");
+    assert.equal(after.humanInControl, false);
+  } finally {
+    await mock.close();
+  }
+});
+
+test("Safe failure semantics: DesktopInputUncertainError is NEVER auto-retried (native and exec fallback)", async () => {
+  // 1. Native mode partial failure (502 with input_sent: true, actions_executed: 2)
+  {
+    const mock = await startMockServer();
+    mock.state.inputFailure = {
+      status: 502,
+      body: {
+        detail: {
+          error: "desktop_input_failed",
+          message: "RFB disconnect mid-batch",
+          input_sent: true,
+          actions_executed: 2,
+        },
+      },
+    };
+    try {
+      const d = Desktop.connect("sb-test-001", {
+        apiKey: "cc_test_key",
+        apiBase: mock.baseUrl,
+        waitOnTakeover: true,
+      });
+      await assert.rejects(
+        () => d.batch([{ type: "click", x: 1, y: 1 }, { type: "click", x: 2, y: 2 }, { type: "type", text: "x" }]),
+        (err) => {
+          assert.ok(err instanceof DesktopInputUncertainError);
+          assert.equal(err.inputSent, true);
+          assert.equal(err.actionsExecuted, 2);
+          return true;
+        },
+      );
+      const inputCalls = mock.state.requests.filter((r) => r.path.endsWith("/desktop/input"));
+      assert.equal(inputCalls.length, 1, "Uncertain native input failure must NEVER be auto-retried");
+    } finally {
+      await mock.close();
+    }
+  }
+
+  // 2. Exec fallback partial failure
+  {
+    const mock = await startMockServer();
+    mock.state.execInputFailure = {
+      ok: false,
+      error: "desktop_input_failed",
+      message: "xdotool exited 1 after 1 action",
+      input_sent: true,
+      actions_executed: 1,
+    };
+    try {
+      const d = Desktop.connect("sb-test-001", {
+        apiKey: "cc_test_key",
+        apiBase: mock.baseUrl,
+        transport: "exec",
+        waitOnTakeover: true,
+      });
+      await assert.rejects(
+        () => d.batch([{ type: "click", x: 1, y: 1 }, { type: "type", text: "x" }]),
+        (err) => {
+          assert.ok(err instanceof DesktopInputUncertainError);
+          assert.equal(err.inputSent, true);
+          assert.equal(err.actionsExecuted, 1);
+          return true;
+        },
+      );
+      const execCalls = mock.state.requests.filter((r) => r.path.endsWith("/exec"));
+      assert.equal(execCalls.length, 1, "Uncertain exec input failure must NEVER be auto-retried");
+    } finally {
+      await mock.close();
+    }
+  }
+});
