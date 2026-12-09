@@ -225,13 +225,16 @@ class AnthropicComputerAdapter:
         if all(name != "cursor_position" for _, name, _ in parsed):
             actions: list[dict[str, Any]] = []
             wants_shot = False
-            for _, name, inp in parsed:
-                if name == "screenshot":
-                    wants_shot = True
-                else:
-                    act = self._to_desktop_action(name, inp)
-                    if act is not None:
-                        actions.append(act)
+            try:
+                for _, name, inp in parsed:
+                    if name == "screenshot":
+                        wants_shot = True
+                    else:
+                        act = self._to_desktop_action(name, inp)
+                        if act is not None:
+                            actions.append(act)
+            except Exception as exc:  # malformed or unsupported action: nothing was sent
+                return _turn_error(parsed, f"Desktop action error: {exc}")
             if not actions:
                 try:
                     shot = self.desktop.screenshot(
@@ -265,24 +268,13 @@ class AnthropicComputerAdapter:
                     screenshot_quality=self.quality,
                     screenshot_scale=self.scale,
                 )
-            except DesktopInputUncertainError as exc:
-                return [
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": tu_id,
-                        "is_error": True,
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": (
-                                    f"Desktop action outcome uncertain (input may already have been sent, "
-                                    f"not retried): {exc}. Take a screenshot to inspect state before acting again."
-                                ),
-                            }
-                        ],
-                    }
-                    for tu_id, _, _ in parsed
-                ]
+            except (DesktopInputUncertainError, TimeoutError, OSError) as exc:
+                # A timeout or dropped connection after the POST may follow input that already ran.
+                return _turn_error(
+                    parsed,
+                    f"Desktop action outcome uncertain (input may already have been sent, "
+                    f"not retried): {exc}. Take a screenshot to inspect state before acting again.",
+                )
             except CathedralError as exc:
                 return [
                     {
@@ -441,3 +433,16 @@ class OpenAIComputerAdapter:
         if acknowledged:
             out["acknowledged_safety_checks"] = acknowledged
         return out
+
+
+def _turn_error(parsed: list[Any], text: str) -> list[dict[str, Any]]:
+    """One is_error tool_result per tool_use in the turn, so the agent loop always gets an answer."""
+    return [
+        {
+            "type": "tool_result",
+            "tool_use_id": tu_id,
+            "is_error": True,
+            "content": [{"type": "text", "text": text}],
+        }
+        for tu_id, _, _ in parsed
+    ]

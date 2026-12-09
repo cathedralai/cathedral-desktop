@@ -148,6 +148,33 @@ def test_anthropic_handle_turn_returns_is_error_tool_results_on_batch_failure():
     assert all(r.get("is_error") is True for r in results2)
 
 
+
+def test_anthropic_handle_turn_never_raises_on_bad_action_or_timeout():
+    # A malformed or unsupported action in a batched turn, and a client timeout after the
+    # POST, must come back as is_error tool_results, never as an exception.
+    adapter = AnthropicComputerAdapter(FakeDesktop())
+    bad_turn = [
+        SimpleNamespace(id="b1", name="computer", input={"action": "mouse_move"}),
+        SimpleNamespace(id="b2", name="computer", input={"action": "zoom", "region": [0, 0, 10, 10]}),
+    ]
+    results = adapter.handle_turn(bad_turn)
+    assert [r["tool_use_id"] for r in results] == ["b1", "b2"]
+    assert all(r.get("is_error") is True for r in results)
+
+    class HangingDesktop(FakeDesktop):
+        def batch(self, actions: list[dict[str, Any]], **kwargs: Any) -> ActionResult:
+            raise TimeoutError("timed out")
+
+    adapter2 = AnthropicComputerAdapter(HangingDesktop())
+    turn = [
+        SimpleNamespace(id="t1", name="computer", input={"action": "left_click", "coordinate": [10, 10]}),
+        SimpleNamespace(id="t2", name="computer", input={"action": "type", "text": "hi"}),
+    ]
+    results2 = adapter2.handle_turn(turn)
+    assert [r["tool_use_id"] for r in results2] == ["t1", "t2"]
+    assert all(r.get("is_error") is True for r in results2)
+    assert "uncertain" in results2[0]["content"][0]["text"].lower()
+
 def test_examples_are_valid_python_and_concise():
     examples_dir = Path(__file__).resolve().parents[1] / "examples"
     claude_src = (examples_dir / "claude_10_lines.py").read_text(encoding="utf-8")
