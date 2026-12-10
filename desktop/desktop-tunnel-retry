@@ -3,13 +3,16 @@
 
 desktop-up --foreground already waited DESKTOP_TUNNEL_WAIT for egress. When that
 misses, this process is launched as a supervised child so a late tunnel still
-writes /work/desktop.json without killing the display. Exit 0 once a link lands.
+writes /work/desktop.json without killing the display. After the link lands it
+stays alive as long as its cloudflared does: the supervisor treats this process
+like the on-time cloudflared, so only a tunnel that dies after publishing a link
+ends the room. cloudflared stays in this process group so the supervisor's
+killpg on shutdown stops it too.
 """
 from __future__ import annotations
 
 import datetime
 import json
-import os
 import re
 import signal
 import subprocess
@@ -65,29 +68,26 @@ def main() -> int:
         with LOG.open("a") as log:
             proc = subprocess.Popen(
                 ["cloudflared", "tunnel", "--no-autoupdate", "--url", "http://localhost:6080"],
-                stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                stdout=log, stderr=subprocess.STDOUT,
             )
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             base = tunnel_url()
             if base:
                 write_link(base, pw=pw, room=room, res=res, server=server, web=web)
-                # Leave cloudflared running; the supervisor owns the process group.
-                return 0
+                # Exiting here would look like a dead desktop child to the supervisor.
+                proc.wait()
+                print("desktop tunnel retry: cloudflared exited after publishing the link", flush=True)
+                return 1
             if proc.poll() is not None:
                 break
             time.sleep(0.2)
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        if proc.poll() is None:
+            proc.terminate()
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            proc.kill()
             proc.wait(timeout=5)
         time.sleep(2)
 

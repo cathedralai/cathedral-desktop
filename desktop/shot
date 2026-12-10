@@ -24,12 +24,15 @@ if [ -n "$region" ] && ! [[ "$region" =~ ^[0-9]+,[0-9]+,[0-9]+,[0-9]+$ ]]; then
   echo "shot: --region must be X,Y,W,H" >&2; exit 2
 fi
 out="/work/screen.$fmt"
+rm -f "$out"  # a failed capture must never leave an earlier screenshot to print
 args=(-o); [ -n "$region" ] && args+=(-a "$region")
 if [ "$scale" = 100 ]; then
   [ "$fmt" = jpg ] && args+=(-q "$q")
   if ! scrot "${args[@]}" "$out" >/dev/null 2>&1; then
     # The old fallback, for the plain full-screen PNG only.
-    if [ "$fmt" = png ] && [ -z "$region" ]; then import -window root "$out"; else echo "shot: capture failed" >&2; exit 1; fi
+    if [ "$fmt" = png ] && [ -z "$region" ]; then
+      import -window root "$out" || { echo "shot: capture failed" >&2; exit 1; }
+    else echo "shot: capture failed" >&2; exit 1; fi
   fi
 else
   # -scale (box filter) rather than -resize (Lanczos): far cheaper, and a reduced agent view only

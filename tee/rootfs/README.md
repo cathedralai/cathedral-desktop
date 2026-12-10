@@ -10,6 +10,10 @@ whole rootfs and the AB#363 fingerprint stays one number.
 bash tee/rootfs/build-desktop-rootfs.sh /work/rootfs-out      # root, amd64 Debian 13, internet
 ```
 
+CI does the same in `.github/workflows/tee-rootfs.yml` (a privileged `debian:trixie-slim` container on a
+GitHub runner) for every change to the rootfs, boxd or `desktop/`, and keeps the outputs as an artifact
+for 14 days. The job summary gives the root hash and the `dm-mod.create` line.
+
 Builds boxd from `tee/boxd`, runs mmdebstrap (trixie, minbase + the desktop packages), installs the
 cathedral-desktop files, renders the wallpaper, makes the squashfs (zstd), formats dm-verity with a
 fixed salt and no superblock, verifies it, and writes `desktop.dm-create`.
@@ -34,7 +38,7 @@ Kernel options the guest needs built in: `SQUASHFS`, `DM_VERITY`, `DM_INIT`, `OV
 ## Inside the box
 
 `box-init` brings up eth0 by DHCP, starts `boxd` (8443 TLS line protocol, 8444 sealed stream),
-`desktop-up` (Xvfb 1280x800, openbox, picom, tint2, x11vnc on localhost), and Chromium with
+`desktop-up` (TigerVNC 1280x800 on localhost, openbox, tint2; Xvfb and x11vnc stay as the fallback), and Chromium with
 `--remote-debugging-port=9222` on localhost. Console lines: `NET`, `KEY`, `CERT`, `STREAMKEY`,
 `BINDING`, `ATTEST`, `LISTEN`, `DESKTOP ready`. `HALT` on the console powers off.
 

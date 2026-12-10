@@ -28,7 +28,7 @@ mkdir -p "$WORK"
 
 PKGS="bash coreutils util-linux busybox-static udhcpc iproute2 ca-certificates curl procps psmisc dbus-x11 \
 xvfb x11-xserver-utils x11-utils x11-apps xdotool scrot imagemagick \
-x11vnc openbox tint2 feh picom xfce4-terminal \
+tigervnc-standalone-server x11vnc openbox tint2 feh picom xfce4-terminal \
 chromium fonts-dejavu fonts-noto-color-emoji fonts-inter fonts-jetbrains-mono \
 papirus-icon-theme adwaita-icon-theme gnome-themes-extra python3"
 R="$WORK/root"
@@ -42,7 +42,7 @@ fi
 
 log "cathedral-desktop files"
 install -m 755 "$WORK/boxd" "$R/usr/local/bin/boxd"
-install -m 755 "$TOP/desktop/desktop-up" "$TOP/desktop/shot" "$TOP/desktop/browser" "$R/usr/local/bin/"
+install -m 755 "$TOP/desktop/desktop-up" "$TOP/desktop/shot" "$TOP/desktop/step" "$TOP/desktop/settle" "$TOP/desktop/browser" "$R/usr/local/bin/"
 mkdir -p "$R/opt/desktop/web" "$R/usr/share/themes/Cathedral/openbox-3" "$R/etc/boxd"
 install -m 644 "$TOP/desktop/theme/openbox-themerc" "$R/usr/share/themes/Cathedral/openbox-3/themerc"
 install -m 644 "$TOP/desktop/theme/tint2rc" "$TOP/desktop/theme/picom.conf" "$TOP/desktop/theme/terminalrc" "$TOP/desktop/theme/gtk-settings.ini" "$R/opt/desktop/"

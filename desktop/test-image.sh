@@ -55,12 +55,36 @@ echo 'Local startup and service-exit check passed'
 # Image CMD with no egress: local X11 must stay up for /exec; do not tear down the room.
 name="desktop-no-tunnel-$RANDOM"
 NAMES+=("$name")
-"${RUN[@]}" --name "$name" "$IMAGE" >/dev/null
+"${RUN[@]}" -e DESKTOP_TUNNEL_WAIT=5 --name "$name" "$IMAGE" >/dev/null
 wait_ready "$name"
+# Past the tunnel deadline the background retry keeps failing; the room must stay ready.
+sleep 15
 docker exec "$name" xdpyinfo -display :1 >/dev/null
 docker exec "$name" pgrep -x "$VNC_PROC" >/dev/null
+docker exec "$name" pgrep -f desktop-tunnel-retry >/dev/null
 test "$(docker inspect "$name" --format '{{.State.Running}}')" = true
 test "$(docker exec "$name" cat /run/desktop/state)" = ready
 echo 'Offline image-start keeps local desktop ready'
 
+# With DESKTOP_NO_TUNNEL=1, the declared CMD skips cloudflared completely, binds loopback 6080,
+# uses no VNC password, and becomes ready even with --network none.
+name="desktop-port-link-$RANDOM"
+NAMES+=("$name")
+"${RUN[@]}" -e DESKTOP_NO_TUNNEL=1 --name "$name" "$IMAGE" >/dev/null
+wait_ready "$name"
+if docker exec "$name" pgrep -x cloudflared >/dev/null; then echo 'cloudflared started despite DESKTOP_NO_TUNNEL=1' >&2; exit 1; fi
+docker exec "$name" sh -c 'test ! -e /work/vnc-password && test ! -e /work/desktop.json && test ! -e /work/desktop-url.txt'
+test "$(docker exec "$name" curl -s -o /dev/null -m 5 -w '%{http_code}' http://127.0.0.1:6080/)" = 200
+docker exec "$name" xdpyinfo -display :1 >/dev/null
+echo 'DESKTOP_NO_TUNNEL=1 offline port-link check passed'
+
+# The current service overrides CMD and still starts the desktop through exec.
+name="desktop-legacy-$RANDOM"
+NAMES+=("$name")
+"${RUN[@]}" --name "$name" "$IMAGE" sleep infinity >/dev/null
+timeout 60 docker exec "$name" desktop-up >/dev/null
+wait_ready "$name"
+docker exec "$name" xdpyinfo -display :1 >/dev/null
+test "$(docker inspect "$name" --format '{{.State.Running}}')" = true
+echo 'Legacy exec start check passed'
 echo "Desktop image smoke checks passed ($SERVER under $RUNTIME)"

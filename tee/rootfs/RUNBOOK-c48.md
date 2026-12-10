@@ -123,7 +123,7 @@ that opens more than one stream mints per connection rather than carrying a tick
 
 ## VNC authentication
 
-The TEE box runs x11vnc with no password (`desktop-up --vnc-auth none`, set by `box-init`): it
+The TEE box runs TigerVNC (x11vnc before this change) with no password (`desktop-up --vnc-auth none`, set by `box-init`): it
 listens on localhost inside the box and the sealed stream, attested and ticketed, is the gate. The
 viewer still handles a box that asks for one, and the public-tunnel path keeps its password.
 
@@ -148,13 +148,17 @@ cleanup of children that remain in that group.
 K=~/Documents/TOOLS/.credentials/cathedral-tee-ticket-20261106.key
 printf 'package main\nimport "fmt"\nfunc main(){fmt.Println("hello from the box")}\n' > /tmp/hello.go
 CGO_ENABLED=0 go build -o /tmp/hello /tmp/hello.go
-python3 tee/client/combined_check.py --boxes 10 \
+python3 tee/client/combined_check.py --boxes 10 --wait-desktop \
   --launch '/root/snptest/launch-desktop.sh {i}' \
   --fingerprint-file /root/snptest/fingerprint.txt --ticket-key $K \
   --binary /tmp/hello --expect-output 'hello from the box' \
   --tampered-launch '/root/snptest/launch-desktop.sh tampered' \
   --json-out ~/Documents/INBOX/ab364-ten-boxes.json
 ```
+
+Run it from main's `tee/client` (1 Dec 2026 or later): with `--wait-desktop` it refuses a box whose
+console says `DESKTOP ready ... vnc-down`, so a box whose TigerVNC died fails at boot instead of
+passing. An older copy reads the uptime from the wrong word and never sees `vnc-down`.
 
 It prints one line per box, a table of per-step times (boot to `LISTEN`, or to `DESKTOP ready`
 with `--wait-desktop`; report; link; verify; job) with min, median and max, the offline tamper
