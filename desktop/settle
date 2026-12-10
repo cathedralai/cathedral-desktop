@@ -1,0 +1,277 @@
+#!/usr/bin/python3 -IS
+# Wait for the screen's answer to an input, then for it to stop changing. `step --settle auto` runs the
+# input through this (settle -- xdotool ...), in place of a fixed sleep after it.
+#
+#   1. Baseline: start watching X DAMAGE and empty it before the input, so drawing left over from before
+#      the click is never taken for its answer.
+#   2. Run the input.
+#   3. Wait by the kind of input (the rule). fast is an allowlist; everything else is press.
+#      fast   only when every xdotool command in the chain is a pointer move (mousemove,
+#             mousemove_relative), a scroll (click, mousedown or mouseup of button 4 to 7), typed text with
+#             no newline, or navigation keys (BackSpace, Tab, ISO_Left_Tab, Escape, the arrows, Home, End,
+#             Page_Up, Page_Down) with no modifier but shift. Once the screen has changed after the baseline, return when it has been quiet for
+#             --quiet; with no change at all, wait the --floor.
+#      press  everything else: buttons 1 to 3 (mouseup alone too: links and GTK buttons fire on release),
+#             Return or KP_Enter anywhere, a single character as a key (through an agent it is a shortcut,
+#             like a web app's "#" to delete), space, Delete, function keys, other modifiers (ctrl+r,
+#             alt+Left), and anything this does not recognise. desktop/settle-rules.json lists cases. These can start work that answers late (a link
+#             paints its page after the network, often after an instant :active repaint), so never
+#             return before --floor: at max(input end + floor, last change + quiet).
+#      Both never longer than --max. The fixed 300 ms wait they replace is the floor, so a press never
+#      returns sooner than it did, and other input only once the screen has shown its answer.
+#
+# Usage: settle [--quiet MS] [--floor MS] [--max MS] [--report] [--verbose] [-- COMMAND ARGS...]
+#        defaults 50, 300, 1000. Without a command it times from its own start, with the fast rule.
+# --report prints one line on stderr: settle_ms=N damage_events=M first_burst_ms=F last_burst_ms=L
+#          rule=press|fast result=quiet|floor|cap (F and L are "-" when the screen did not change).
+# Exit 0 done, 2 bad flag, 3 the command could not start (nothing was sent), 4 nothing ran (no display,
+# no DAMAGE, no library), 5 the command ran but the wait failed, 6 the command ran and failed (part of
+# the input may have been sent). They tell a caller whether the input happened.
+# Standard library only (ctypes on libX11 and libXdamage, which x11vnc and chromium already pull in),
+# and -IS skips site and user paths: this runs once per agent step, so start-up time is the cost.
+import os
+import sys
+
+phase = "setup"  # "setup" until the command has been started: then a failure must not exit 4
+
+
+def die(msg, code):
+    sys.stderr.write("settle: " + msg + "\n")
+    sys.stderr.flush()
+    os._exit(code)
+
+
+try:
+    import ctypes
+    import select
+    import time
+except BaseException as e:  # a broken interpreter must still say "nothing ran"
+    die("cannot start: %s" % e, 4)
+
+
+def parse(argv):
+    opts = {"--quiet": 50, "--floor": 300, "--max": 1000}
+    flags = {"--report": False, "--verbose": False}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            return opts, flags, argv[i + 1:]
+        if a in flags:
+            flags[a] = True
+        elif a in opts:
+            v = argv[i + 1] if i + 1 < len(argv) else ""
+            if not v.isdigit() or int(v) > 10000:
+                die(a + " must be milliseconds, 0 to 10000", 2)
+            opts[a] = int(v)
+            i += 1
+        else:
+            die("unknown argument " + a, 2)
+        i += 1
+    return opts, flags, []
+
+
+FAST_KEYS = {"BackSpace", "Tab", "ISO_Left_Tab", "Escape", "Left", "Right", "Up", "Down", "Home",
+             "End", "Page_Up", "Page_Down", "shift", "Shift", "Shift_L", "Shift_R"}
+SHIFT = {"shift", "Shift", "Shift_L", "Shift_R"}
+TAKES_VALUE = {"--repeat", "--delay", "--window", "--screen", "--repeat-delay", "--terminator", "--args"}
+WORDS = {"click", "mousedown", "mouseup", "mousemove", "mousemove_relative", "key", "keydown", "keyup", "type"}
+
+
+def fast_key(k):
+    *mods, key = k.split("+")
+    if any(m not in SHIFT for m in mods) or not key:
+        return False
+    return key in FAST_KEYS
+
+
+def rule_for(cmd):
+    """fast only for input known not to start late work (an allowlist); anything else is press, so it
+    never returns sooner than the fixed 300 ms wait did."""
+    if not cmd:
+        return "fast"  # no input: settle alone, timed from its own start
+    if os.path.basename(cmd[0]) != "xdotool" or len(cmd) < 2:
+        return "press"
+    a, i = cmd[1:], 0
+
+    def options(i):
+        while i < len(a) and a[i].startswith("--") and a[i] != "--":
+            if a[i] == "--file":
+                return None  # typed text from a file: not read here
+            i += 2 if a[i] in TAKES_VALUE else 1
+        return i
+
+    while i < len(a):
+        t = a[i]
+        i += 1
+        if t in ("mousemove", "mousemove_relative"):
+            i = options(i)
+            if i is None:
+                return "press"
+            if i < len(a) and a[i] == "--":
+                i += 1
+            n = 0
+            while i < len(a) and n < 2 and a[i].lstrip("-").isdigit():
+                i, n = i + 1, n + 1
+            if n != 2:
+                return "press"
+        elif t in ("click", "mousedown", "mouseup"):
+            i = options(i)
+            if i is None or i >= len(a) or a[i] not in ("4", "5", "6", "7"):
+                return "press"
+            i += 1
+        elif t == "type":  # takes every argument after it as text
+            j, i = i, options(i)
+            if i is None or any(o in ("--args", "--terminator") for o in a[j:i]):
+                return "press"  # the text ends early and more commands may follow: not read here
+            text = a[i + 1:] if i < len(a) and a[i] == "--" else a[i:]
+            return "press" if any("\n" in v or "\r" in v for v in text) else "fast"
+        elif t in ("key", "keydown", "keyup"):
+            i = options(i)
+            if i is None:
+                return "press"
+            if i < len(a) and a[i] == "--":
+                i += 1
+            n = 0
+            while i < len(a) and a[i] not in WORDS:
+                if not fast_key(a[i]):
+                    return "press"
+                i, n = i + 1, n + 1
+            if n == 0:
+                return "press"
+        else:
+            return "press"  # not on the list
+    return "fast"
+
+
+def run(cmd):
+    """Run the input with stdout discarded, as step did; return its exit code, or None when it could
+    not start. The pipe closes on exec, so any bytes on it mean exec failed and nothing was sent."""
+    global phase
+    r, w = os.pipe()  # not inherited: exec closes w
+    pid = os.fork()
+    phase = "input"  # from here a failure may come after the input happened
+    if pid == 0:
+        try:
+            os.close(r)
+            fd = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(fd, 1)
+            os.execvp(cmd[0], cmd)
+        except BaseException as e:
+            os.write(w, str(getattr(e, "errno", 0) or 1).encode())
+        finally:
+            os._exit(127)
+    os.close(w)
+    failed = os.read(r, 16)
+    os.close(r)
+    rc = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    return None if failed else rc
+
+
+def main(argv):
+    global phase
+    opts, flags, cmd = parse(argv)
+    if opts["--quiet"] < 1 or opts["--max"] < 1:
+        die("--quiet and --max must be at least 1", 2)
+    quiet, floor, cap = opts["--quiet"] / 1000.0, opts["--floor"] / 1000.0, opts["--max"] / 1000.0
+
+    x11 = ctypes.CDLL("libX11.so.6")
+    xdamage = ctypes.CDLL("libXdamage.so.1")
+    P, U = ctypes.c_void_p, ctypes.c_ulong
+    x11.XOpenDisplay.restype, x11.XOpenDisplay.argtypes = P, [ctypes.c_char_p]
+    x11.XDefaultRootWindow.restype, x11.XDefaultRootWindow.argtypes = U, [P]
+    for f in ("XConnectionNumber", "XPending", "XFlush", "XCloseDisplay"):
+        getattr(x11, f).argtypes = [P]
+    x11.XNextEvent.argtypes = [P, P]
+    x11.XSync.argtypes = [P, ctypes.c_int]
+    xdamage.XDamageQueryExtension.argtypes = [P, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+    xdamage.XDamageCreate.restype, xdamage.XDamageCreate.argtypes = U, [P, U, ctypes.c_int]
+    xdamage.XDamageSubtract.argtypes = [P, U, U, U]
+    # Xlib's own handlers exit(1), which would hide whether the input ran. A protocol error is not
+    # fatal to the wait; a lost connection ends it with the code for the phase it happened in.
+    on_error = ctypes.CFUNCTYPE(ctypes.c_int, P, P)(lambda d, e: 0)
+    on_io_error = ctypes.CFUNCTYPE(ctypes.c_int, P)(lambda d: die("lost the display", 4 if phase == "setup" else 5))
+    x11.XSetErrorHandler(on_error)
+    x11.XSetIOErrorHandler(on_io_error)
+
+    dpy = x11.XOpenDisplay(os.environ.get("DISPLAY", ":1").encode())
+    if not dpy:
+        die("cannot open the display", 4)
+    ev_base, err_base = ctypes.c_int(), ctypes.c_int()
+    if not xdamage.XDamageQueryExtension(dpy, ctypes.byref(ev_base), ctypes.byref(err_base)):
+        die("the display has no DAMAGE extension", 4)
+    damage_notify = ev_base.value  # XDamageNotify is event 0 of the extension
+    event = ctypes.create_string_buffer(192)  # sizeof(XEvent) on 64-bit Linux
+
+    def drain():
+        """Read every queued event; True if any was a damage report. Empties the region again."""
+        seen = False
+        while x11.XPending(dpy) > 0:
+            x11.XNextEvent(dpy, event)
+            if ctypes.c_int.from_buffer(event).value == damage_notify:
+                seen = True
+        if seen:
+            xdamage.XDamageSubtract(dpy, damage, 0, 0)
+            x11.XFlush(dpy)
+        return seen
+
+    # ReportNonEmpty: one event when the damaged region goes from empty to non-empty, re-armed by each
+    # subtract, so a burst of drawing costs a few events, not one per rectangle. Damage on the root
+    # window covers everything drawn on screen. A new damage object also reports its whole window once.
+    damage = xdamage.XDamageCreate(dpy, x11.XDefaultRootWindow(dpy), 3)
+    # The baseline: after this round trip every event for drawing before now is queued; drop it all.
+    x11.XSync(dpy, 0)
+    drain()
+    xdamage.XDamageSubtract(dpy, damage, 0, 0)
+    x11.XSync(dpy, 0)
+    drain()
+
+    rule = rule_for(cmd)
+    if cmd:
+        rc = run(cmd)
+        if rc is None:
+            die("cannot run %s" % cmd[0], 3)
+        if rc != 0:
+            die("%s exited %d" % (cmd[0], rc), 6)
+    phase = "wait"
+
+    fd = x11.XConnectionNumber(dpy)
+    start = time.monotonic()
+    first = last = None  # times of the first and latest damage seen after the baseline
+    events = 0
+    while True:
+        if drain():
+            events += 1
+            last = time.monotonic()
+            first = first or last
+        now = time.monotonic()
+        if now - start >= cap:
+            result = "cap"
+            break
+        if last is None:
+            due = start + floor
+        elif rule == "press":  # changes never shorten a press below the floor
+            due = max(start + floor, last + quiet)
+        else:
+            due = last + quiet
+        if now >= due:
+            result = "floor" if last is None or due == start + floor else "quiet"
+            break
+        if x11.XPending(dpy) == 0:
+            select.select([fd], [], [], min(due, start + cap) - now)
+    ms = int((time.monotonic() - start) * 1000)
+    if flags["--report"] or flags["--verbose"]:
+        rel = lambda t: "-" if t is None else str(int((t - start) * 1000))
+        sys.stderr.write("settle_ms=%d damage_events=%d first_burst_ms=%s last_burst_ms=%s rule=%s result=%s\n"
+                         % (ms, events, rel(first), rel(last), rule, result))
+    x11.XCloseDisplay(dpy)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except SystemExit:
+        raise
+    except BaseException as e:
+        die("%s: %s" % (type(e).__name__, e), 4 if phase == "setup" else 5)

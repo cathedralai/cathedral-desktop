@@ -15,7 +15,7 @@ to the viewer is not signed either.
 product path is AB#421 (preview URL with TLS in the guest) and AB#425 (streams through the edge).
 Until one of those ships with published evidence, describe this as a demo you run yourself.
 
-What it is: TigerVNC as the display + openbox + picom + tint2 in the Cathedral look (Inter, JetBrains Mono, one coral
+What it is: TigerVNC as the display + openbox + tint2 (picom shadows opt in with `--compositor picom`) in the Cathedral look (Inter, JetBrains Mono, one coral
 accent), Chromium, xfce4-terminal, xdotool and scrot inside a stock sealed room (AMD SEV-SNP host,
 gVisor room). Xtigervnc is the X display and the VNC server in one, on localhost only (x11vnc over Xvfb
 remains as `desktop-up --server x11vnc`); a branded noVNC page sits in front of it;
@@ -49,8 +49,15 @@ uv venv .venv && uv pip install --python .venv/bin/python anthropic
 ```
 
 Each step is one exec by default: the last input of a turn runs through the room's `step`, which
-returns the screenshot in the same exec (`--settle-ms`, default 300, is the wait before it).
+returns the screenshot in the same exec. `--settle auto` (the default) waits by the kind of input:
+moves, scrolls, typing and navigation keys return 50 ms after the screen's answer stops changing
+(300 ms when nothing changes); anything else, clicks, Return and single-key shortcuts included, waits
+at least 300 ms, since its answer can come late; never more than 1 s. `desktop/settle-rules.json` lists
+cases. `--settle MS` (or the old `--settle-ms MS`) is a fixed wait.
 `--no-one-call-steps` sends the input and the screenshot as two execs, for an image without `step`.
+Screenshots go to the model as JPEG at quality 75, scaled to 80 percent (1024x640 of a 1280x800
+desktop). The model clicks in screenshot pixels and the agent maps each coordinate back to the desktop.
+`--png` and `--scale 100` send the full-size PNG as before; `--display WxH` names another desktop size.
 
 Screenshots and `receipts.json` land in `runs/<timestamp>/`. The log records exec request IDs, not
 signed receipt IDs; `complete: true` means the agent ended normally, not that the receipts passed
@@ -108,6 +115,53 @@ readiness, service failure, offline image-start stays up; not for kasm) and
 password check, switch refusal), all in disposable containers with networking disabled. The published
 digest and the gated service still need their live acceptance run.
 
+### Pool variant (AB#894)
+
+Ready rooms (the pool) start with `start: "image"` and stay deny_all until a claim, and their viewer goes
+through an authenticated private port path, not a public link. The tunnel CMD above cannot serve them: the
+quick tunnel has no egress before the claim, after it the room would publish a public link, and
+`ctcli desktop` expects no VNC password.
+
+`pool/Dockerfile` is the live desktop (cathedral-desktop 3a7bbe71, `sha256:20f01a75...`), pinned by digest,
+plus one layer with this repository's `desktop-up`, and the CMD
+`desktop-up --foreground --vnc-auth none --web-listen 127.0.0.1`:
+
+- no tunnel and no VNC password; the gate is the sealed room and the port path, which dials 127.0.0.1
+  inside the room;
+- `--web-listen 127.0.0.1` binds the page's web server (websockify, 6080) to localhost. Without it,
+  websockify binds every address, as it always has. VNC (5901) is localhost only in every mode;
+- foreground startup writes `ready` to `/run/desktop/state`, which the hotel's ready probe reads.
+
+The live image is only read, so its layers, digest and tag stay as they are. `publish-image` with target
+`pool` (by hand, from main only) builds just this variant, pushes one tag,
+`ghcr.io/cathedralai/cathedral-desktop:pool-<git sha>`, and checks in the registry that it is the live
+image's layers plus one, with the same config but CMD. Its digest still needs an allowlist entry (with a
+ready probe) in cathedral-sandbox before any room can start it. CI pulls the live image, builds the
+variant and runs `bash pool/test-image.sh BASE POOL DEFAULT RUNTIME` under runc and gVisor with no
+network: ready, nothing listening beyond loopback, VNC security type None only, no tunnel or link files,
+and the default bind of the image just built still on every address. Then, on Docker's default network,
+it prints `ss -ltnp` and the websockify command line in the pool room (every listener must be 127.0.0.1
+or ::1) and in the live desktop as a control (0.0.0.0:6080). `python3 pool/test_pool_image.py` checks
+both CMDs.
+
+### Sway pool variant (AB#894)
+
+`pool/sway/` is a second pool desktop: Sway (wlroots headless backend, pixman renderer, no display device,
+runs under gVisor), wayvnc on 127.0.0.1:5900, websockify on 127.0.0.1:6080 (RFB over WebSocket, the port
+`ctcli desktop` and the pool viewer dial), Chromium, foot and waybar, under `desktop-supervisor` as PID 1.
+It is the M-S bench image (PR61, `bench/sway` at 43b32fdc, benched on the sealed hotel nc-miner-test)
+without the bench tools: the supervisor and the Sway, foot and waybar configs are that commit's, byte for
+byte. Same contract as the pool variant above: `ready` in `/run/desktop/state` once the Sway IPC socket, an
+RFB greeting on 5900 and a 101 on 6080 answer; nothing beyond loopback; no tunnel; no VNC password; a dead
+Sway, wayvnc or websockify ends the room non-zero. CMD `["/usr/local/bin/desktop-supervisor"]`, no
+ENTRYPOINT.
+
+`publish-image` with target `pool-sway` (by hand, from main only) builds it, runs
+`bash pool/sway/test-image.sh IMAGE runsc` under the sealed hotels' gVisor, pushes that tested image as
+`ghcr.io/cathedralai/cathedral-desktop:pool-sway-<git sha>`, and pulls it back by digest to check the argv
+and the supervisor. CI runs the same test under runc and gVisor on every pull request. Its digest needs its
+own allowlist entry (with the ready probe) in cathedral-sandbox before any room can start it.
+
 ## Rebuild and check the fingerprint
 
 The desktop TEE box (`tee/`) is an AMD SEV-SNP guest. Its launch fingerprint is the MEASUREMENT the
@@ -155,14 +209,16 @@ What this does and does not show (details in `tee/build/README.md`):
 |---|---|
 | `desktop/bootstrap` | apt install of the desktop stack inside a stock room, idempotent, about 60 s |
 | `desktop/shot`, `desktop/step` | `shot`: screenshot, PNG by default, `--jpeg [Q]`, `--scale PCT`, `--region X,Y,W,H` for smaller ones; `step ... -- <xdotool args>`: the input and the screenshot in one exec |
-| `desktop/desktop-up` | starts the display (TigerVNC by default; `--server x11vnc` or `--server kasm`), openbox, picom, tint2, the branded page, optional tunnel; `--restart` reloads the look; `--wallpaper neutral` (default, plain dark), `cathedral` (branded), `'#RRGGBB'` or `/work/your.png` |
+| `desktop/desktop-up` | starts the display (TigerVNC by default; `--server x11vnc` or `--server kasm`), openbox, tint2 (picom only with `--compositor picom`), the branded page (every address; `--web-listen 127.0.0.1` for localhost only), optional tunnel; `--restart` reloads the look; `--wallpaper neutral` (default, plain dark), `cathedral` (branded), `'#RRGGBB'` or `/work/your.png` |
 | `desktop/theme/` | openbox theme, tint2 panel, picom, terminal colours, GTK dark, wallpaper renderer, launcher entries |
 | `desktop/web/index.html` | the branded noVNC page: status chip, room id, password from the URL fragment |
 | `desktop/browser` | Chromium with the flags that work as root under gVisor |
 | `ctdesk` | the CLI above, customer path only (`ctcli sandbox exec/download`) |
 | `agent/cathedral_computer_use.py` | computer-use loop; by default one receipted exec per step (the room's `step`: input and screenshot), `--no-one-call-steps` for two |
 | `Dockerfile` | the prebuilt image: runs `desktop/bootstrap` at build, base image and cloudflared pinned |
-| `.github/workflows/publish-image.yml` | builds and pushes the image to GHCR, by hand only |
+| `pool/Dockerfile` | the pool variant: the live image by digest, plus `desktop-up`, CMD with no tunnel, no VNC password and the page on localhost |
+| `pool/sway/` | the Sway pool variant: Sway headless, wayvnc and websockify on loopback, Chromium, `desktop-supervisor` as PID 1 |
+| `.github/workflows/publish-image.yml` | builds and pushes the image (or, with target `pool` or `pool-sway`, only that pool variant) to GHCR, by hand only |
 | `evidence/` | screenshots from live rooms |
 | `tee/` | the SEV-SNP desktop TEE box: boxd, rootfs, clients, verifiers, fingerprint tools and rebuild recipes |
 

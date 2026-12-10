@@ -1,7 +1,9 @@
 #!/bin/bash
-# Start the virtual desktop: display :1 (TigerVNC by default), openbox, picom, tint2, a VNC server on
+# Start the virtual desktop: display :1 (TigerVNC by default), openbox, tint2, a VNC server on
 # 5901 (localhost only), the branded noVNC page on 6080 and, with --tunnel, a cloudflared quick tunnel.
 # Flags: --tunnel      public URL written to /work/desktop-url.txt (password rides in the URL fragment)
+#        --no-tunnel   disable cloudflared quick tunnel even if --tunnel was given (also DESKTOP_NO_TUNNEL=1).
+#                      Defaults --vnc-auth none and --web-listen 127.0.0.1 for Cathedral's private port-6080 link.
 #        --room ID     sandbox id shown on the page and written to /work/desktop.json
 #        --res WxH     screen size (default 1280x800)
 #        --restart     restart the window manager, panel, compositor, VNC and web server (keeps the display, apps, tunnel)
@@ -21,25 +23,52 @@
 #                      as /work/wallpaper.png. The choice is kept in /work/desktop-wallpaper, so a later
 #                      desktop-up or --restart keeps it. Only cathedral puts the name on the right-click
 #                      menu. A customer's desktop carries no Cathedral branding unless they ask for it.
+#        --compositor C  none (default) or picom. picom draws shadows and rounded corners, but it repaints
+#                      the whole screen on every change: on the plan's test box it added 5 to 8 ms from
+#                      draw to pixel and doubled the X side's CPU. The choice is kept in
+#                      /work/desktop-compositor like the wallpaper; --compositor none stops a running picom.
+#        --web-listen A  the address the page's web server (websockify, port 6080) binds. Unset (default): every
+#                      address, as before. 127.0.0.1 keeps it on localhost, which the readiness check
+#                      dials; the pool variant (pool/Dockerfile) sets that. KasmVNC binds localhost
+#                      itself and ignores this.
 #        --foreground  exclusive image startup: check readiness and supervise the desktop
 # VNC password: $VNC_PASSWORD, else generated once into /work/vnc-password (0600).
 set -u
-TUNNEL=0; FG=0; RESTART=0; ROOM="${DESKTOP_ROOM:-}"; RES="${DESKTOP_RES:-1280x800}"; VNC_AUTH="${DESKTOP_VNC_AUTH:-password}"
-WALL="${DESKTOP_WALLPAPER:-}"; SERVER="${DESKTOP_SERVER:-tigervnc}"
+TUNNEL=0; NO_TUNNEL=0; FG=0; RESTART=0; ROOM="${DESKTOP_ROOM:-}"; RES="${DESKTOP_RES:-1280x800}"
+VNC_AUTH_SET=0; VNC_AUTH="${DESKTOP_VNC_AUTH:-}"; [ -n "$VNC_AUTH" ] && VNC_AUTH_SET=1
+WALL="${DESKTOP_WALLPAPER:-}"; SERVER="${DESKTOP_SERVER:-tigervnc}"; COMP="${DESKTOP_COMPOSITOR:-}"
+WEB_LISTEN_SET=0; WEB_LISTEN="${DESKTOP_WEB_LISTEN:-}"; [ -n "$WEB_LISTEN" ] && WEB_LISTEN_SET=1
+case "${DESKTOP_NO_TUNNEL:-}" in 1|true|TRUE|yes|YES) NO_TUNNEL=1 ;; esac
 while [ $# -gt 0 ]; do
   case "$1" in
     --tunnel) TUNNEL=1 ;;
+    --no-tunnel) NO_TUNNEL=1; TUNNEL=0 ;;
     --foreground) FG=1 ;;
     --restart) RESTART=1 ;;
     --room) ROOM="$2"; shift ;;
-    --vnc-auth) VNC_AUTH="$2"; shift ;;
+    --vnc-auth) VNC_AUTH="$2"; VNC_AUTH_SET=1; shift ;;
     --server) SERVER="$2"; shift ;;
     --res) RES="$2"; shift ;;
     --wallpaper) WALL="$2"; shift ;;
+    --compositor) COMP="$2"; shift ;;
+    --web-listen) WEB_LISTEN="$2"; WEB_LISTEN_SET=1; shift ;;
   esac
   shift
 done
+if [ "$NO_TUNNEL" = 1 ]; then
+  # Private port-6080 mode (Toby 23893): no cloudflared, loopback-only 6080, RFB auth none unless overridden.
+  TUNNEL=0
+  [ "$VNC_AUTH_SET" = 0 ] && VNC_AUTH=none
+  [ "$WEB_LISTEN_SET" = 0 ] && WEB_LISTEN=127.0.0.1
+fi
+[ -n "$VNC_AUTH" ] || VNC_AUTH=password
 case "$SERVER" in tigervnc|x11vnc|kasm) ;; *) echo "desktop-up: --server must be tigervnc, x11vnc or kasm" >&2; exit 2 ;; esac
+case "$COMP" in ''|none|picom) ;; *) echo "desktop-up: --compositor must be none or picom" >&2; exit 2 ;; esac
+# websockify takes its source as [ADDR:]PORT: a bare port is every address (the default, unchanged).
+if [[ -n "$WEB_LISTEN" && ! "$WEB_LISTEN" =~ ^([0-9A-Za-z.-]+|\[[0-9A-Fa-f:.]+\])$ ]]; then
+  echo "desktop-up: --web-listen must be an address, such as 127.0.0.1" >&2; exit 2
+fi
+WEB_SRC=6080; [ -n "$WEB_LISTEN" ] && WEB_SRC="$WEB_LISTEN:6080"
 if [ "$SERVER" = tigervnc ] && ! command -v Xtigervnc >/dev/null; then
   echo "desktop-up: --server tigervnc needs TigerVNC in the image (tigervnc-standalone-server); --server x11vnc is the fallback" >&2; exit 2
 fi
@@ -116,6 +145,12 @@ if [ -n "$WALL" ]; then printf '%s\n' "$WALL" > /work/desktop-wallpaper
 elif [ -s /work/desktop-wallpaper ]; then WALL="$(head -n 1 /work/desktop-wallpaper)"
 else WALL=neutral; fi
 MENU_LABEL=Cathedral; [ "$WALL" = cathedral ] || MENU_LABEL=Desktop
+# Compositor choice, kept the same way: the flag or DESKTOP_COMPOSITOR wins and is saved; else the saved
+# one; else none.
+if [ -n "$COMP" ]; then printf '%s\n' "$COMP" > /work/desktop-compositor
+elif [ -s /work/desktop-compositor ]; then COMP="$(head -n 1 /work/desktop-compositor)"
+else COMP=none; fi
+case "$COMP" in none|picom) ;; *) COMP=none ;; esac
 if [ "$RESTART" = 1 ]; then
   pkill -x openbox; pkill -x tint2; pkill -x picom; pkill -x x11vnc; pkill -f websockify
   for _ in $(seq 1 50); do desktop_procs_alive || break; sleep 0.1; done
@@ -158,8 +193,9 @@ fi
 if ! xdpyinfo >/dev/null 2>&1; then
   if [ "$SERVER" = tigervnc ]; then
     # TigerVNC is the X server and the RFB server in one, so a change is encoded straight from its own
-    # framebuffer, with nothing polling the screen. -CompareFB 1: picom repaints whole frames
-    # (use-damage = false), so compare against the last frame and send only what really changed.
+    # framebuffer, with nothing polling the screen. -CompareFB 1: with picom (opt in) every change is a
+    # whole-frame repaint (use-damage = false), so compare against the last frame and send only what
+    # really changed. Without picom it costs little and still drops repaints that change nothing.
     # The viewer picks the encoding (Tight with JPEG, see desktop/web/index.html).
     if [ "$VNC_AUTH" = none ]; then TIGER_AUTH=(-SecurityTypes None)
     else TIGER_AUTH=(-SecurityTypes VncAuth -rfbauth /run/desktop/vncpass); fi
@@ -185,8 +221,12 @@ if ! xdpyinfo >/dev/null 2>&1; then
   for _ in $(seq 1 100); do xdpyinfo >/dev/null 2>&1 && break; sleep 0.1; done
 fi
 if running -x openbox; then openbox --reconfigure; else launch openbox >/run/desktop/openbox.log 2>&1; sleep 0.6; fi
-if ! running -x picom && command -v picom >/dev/null; then
-  launch picom --config /opt/desktop/picom.conf >/run/desktop/picom.log 2>&1
+if [ "$COMP" = picom ]; then
+  if ! running -x picom && command -v picom >/dev/null; then
+    launch picom --config /opt/desktop/picom.conf >/run/desktop/picom.log 2>&1
+  fi
+elif running -x picom; then
+  pkill -x picom
 fi
 if ! running -x tint2; then
   if [ -f /opt/desktop/tint2rc ]; then launch tint2 -c /opt/desktop/tint2rc >/run/desktop/tint2.log 2>&1
@@ -225,7 +265,7 @@ else
   fi
   # x11vnc and TigerVNC both speak RFB on 5901, so the same page and the same websockify serve either.
   WEB=/usr/share/novnc; [ -f /opt/desktop/web/index.html ] && WEB=/opt/desktop/web
-  running -f websockify || launch websockify --web "$WEB" 6080 localhost:5901 >/run/desktop/websockify.log 2>&1
+  running -f websockify || launch websockify --web "$WEB" "$WEB_SRC" localhost:5901 >/run/desktop/websockify.log 2>&1
 fi
 BASE=""
 # The quick-tunnel link from cloudflared's log. Its error line names the API host

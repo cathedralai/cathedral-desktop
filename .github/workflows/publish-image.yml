@@ -2,10 +2,20 @@
 # (a tag run uses this file at the tagged commit, so it works before the workflow is on main).
 # The package stays as GHCR creates it (private for this repo). Making it public, which the sealed pool
 # needs to pull it, is a separate human decision in the package settings, not part of this workflow.
+# target pool (by hand, from main only) builds and pushes only the pool variant (pool/Dockerfile) as
+# :pool-<git sha>. It reads the live desktop by digest and pushes no other tag.
+# target pool-sway (by hand, from main only) builds only the Sway pool variant (pool/sway), tests it under
+# the sealed hotels' gVisor, and pushes that tested image as :pool-sway-<git sha>. No other tag.
 name: publish-image
 
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: 'desktop: the image from the root Dockerfile, as before. pool: only the pool variant (pool/Dockerfile), from main only. pool-sway: only the Sway pool variant (pool/sway), from main only.'
+        type: choice
+        options: [desktop, pool, pool-sway]
+        default: desktop
   push:
     tags: ['image-v*']
 
@@ -33,12 +43,14 @@ jobs:
 
       # One plain linux/amd64 manifest (no provenance or SBOM index), so the digest is the image itself.
       - name: Build and push linux/amd64
+        if: inputs.target != 'pool' && inputs.target != 'pool-sway'
         run: |
           docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
             --tag "$IMAGE:$GITHUB_SHA" --push .
 
       # Read the digest back from the registry: it is what the sealed pool will pull.
       - name: Digest to job summary
+        if: inputs.target != 'pool' && inputs.target != 'pool-sway'
         run: |
           set -euo pipefail
           digest="$(docker buildx imagetools inspect "$IMAGE:$GITHUB_SHA" --format '{{json .Manifest}}' | jq -r .digest)"
@@ -52,3 +64,116 @@ jobs:
             echo "- the sealed pool pulls only public images; visibility is set by hand in the package settings"
           } >> "$GITHUB_STEP_SUMMARY"
           echo "$IMAGE@$digest"
+
+      # The pool variant (AB#894) publishes from main only, so a branch cannot put a pool image out.
+      - name: Refuse a pool run off main
+        if: inputs.target == 'pool' && github.ref != 'refs/heads/main'
+        run: |
+          echo "the pool variant publishes from main only (this run: $GITHUB_REF)" >&2
+          exit 1
+
+      # pool/Dockerfile: the live desktop, read by its digest, plus one layer with desktop-up and its own CMD.
+      # One new tag, :pool-<git sha>. The live image and every other tag are only read.
+      - name: Build and push the pool variant
+        if: inputs.target == 'pool' && github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          base="$(sed -n 's/^FROM //p' pool/Dockerfile)"
+          [[ "$base" =~ ^ghcr\.io/cathedralai/cathedral-desktop@sha256:[0-9a-f]{64}$ ]] \
+            || { echo "pool/Dockerfile must start FROM the desktop by digest, not $base" >&2; exit 1; }
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+            --file pool/Dockerfile --tag "$IMAGE:pool-$GITHUB_SHA" --push .
+          digest="$(docker buildx imagetools inspect "$IMAGE:pool-$GITHUB_SHA" --format '{{json .Manifest}}' | jq -r .digest)"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no digest for $IMAGE:pool-$GITHUB_SHA" >&2; exit 1; }
+          # Read back from the registry: the base's layers plus exactly one, the same config except CMD, and
+          # no ENTRYPOINT (the hotel's argv is ENTRYPOINT plus CMD). The added layer holds this desktop-up.
+          image() { docker buildx imagetools inspect "$1" --format '{{json .Image}}'; }
+          jq -en --argjson b "$(image "$base")" --argjson p "$(image "$IMAGE@$digest")" '
+            ($p.rootfs.diff_ids | length) == ($b.rootfs.diff_ids | length) + 1
+            and $p.rootfs.diff_ids[:-1] == $b.rootfs.diff_ids
+            and ($b.config | del(.Cmd)) == ($p.config | del(.Cmd))
+            and $b.config.Cmd == ["desktop-up", "--tunnel", "--foreground"]
+            and $p.config.Cmd == ["desktop-up", "--foreground", "--vnc-auth", "none", "--web-listen", "127.0.0.1"]
+            and ($p.config.Entrypoint // []) == []' >/dev/null \
+            || { echo "$IMAGE@$digest is not $base plus one layer and a CMD" >&2; exit 1; }
+          want="$(sha256sum desktop/desktop-up | cut -d' ' -f1)"
+          got="$(docker run --rm --network none --entrypoint sha256sum "$IMAGE@$digest" /usr/local/bin/desktop-up | cut -d' ' -f1)"
+          [ "$got" = "$want" ] || { echo "desktop-up in $IMAGE@$digest is $got, not $want" >&2; exit 1; }
+          {
+            echo "### cathedral-desktop pool variant"
+            echo
+            echo "- tag: \`$IMAGE:pool-$GITHUB_SHA\`"
+            echo "- digest: \`$digest\`"
+            echo "- base: \`$base\` (its layers plus one: desktop-up)"
+            echo "- allowlist argv: \`[\"desktop-up\", \"--foreground\", \"--vnc-auth\", \"none\", \"--web-listen\", \"127.0.0.1\"]\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$IMAGE@$digest"
+
+      # The Sway pool variant (AB#894) publishes from main only too, so a branch cannot put a pool image out.
+      - name: Refuse a pool-sway run off main
+        if: inputs.target == 'pool-sway' && github.ref != 'refs/heads/main'
+        run: |
+          echo "the Sway pool variant publishes from main only (this run: $GITHUB_REF)" >&2
+          exit 1
+
+      # The sealed hotels' gVisor and runsc flags (cathedral-sandbox room-kit/versions.lock GVISOR_RELEASE and
+      # room-kit/sealed/build-guest.sh ROOM_RUNSC_FLAGS), so the image pushed is the one tested under them.
+      - name: Install gVisor (Sway pool variant)
+        if: inputs.target == 'pool-sway' && github.ref == 'refs/heads/main'
+        env:
+          GVISOR_RELEASE: '20261026.0'
+          GVISOR_TARBALL_SHA512: 26e4a327565f5da0f73261a6387e2c20f4695a232e330095a3111b70efd604fdf09d734e8cc8f714dbb5c5607ce8c87ea80b26df549d83a146f2efd5a1af448a
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/gvisor.tar.bz2 "https://storage.googleapis.com/gvisor/releases/release/${GVISOR_RELEASE}/x86_64/gvisor.tar.bz2"
+          echo "${GVISOR_TARBALL_SHA512}  /tmp/gvisor.tar.bz2" | sha512sum -c -
+          mkdir /tmp/gvisor && tar -xjf /tmp/gvisor.tar.bz2 -C /tmp/gvisor
+          sudo cp -a /tmp/gvisor/runsc /tmp/gvisor/gvisor-bin /usr/local/bin/
+          sudo chmod 755 /usr/local/bin/runsc
+          sudo python3 - <<'EOF'
+          import json, os
+          path = "/etc/docker/daemon.json"
+          doc = json.load(open(path)) if os.path.exists(path) else {}
+          doc.setdefault("runtimes", {})["runsc"] = {
+              "path": "/usr/local/bin/runsc",
+              "runtimeArgs": ["--platform=systrap", "--overlay2=none", "--net-raw"],
+          }
+          json.dump(doc, open(path, "w"), indent=2)
+          EOF
+          sudo systemctl restart docker
+          /usr/local/bin/runsc --version | head -1
+
+      # pool/sway: build, test under gVisor (pool/sway/test-image.sh), push that same image as :pool-sway-<sha>,
+      # then pull it back by digest and check the start argv and desktop-supervisor a room will run.
+      - name: Build, test and push the Sway pool variant
+        if: inputs.target == 'pool-sway' && github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          docker build -t pool-sway:publish pool/sway
+          bash pool/sway/test-image.sh pool-sway:publish runsc
+          tag="$IMAGE:pool-sway-$GITHUB_SHA"
+          docker tag pool-sway:publish "$tag"
+          docker push "$tag"
+          manifest="$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest}}')"
+          media="$(jq -r .mediaType <<<"$manifest")"
+          digest="$(jq -r .digest <<<"$manifest")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no digest for $tag" >&2; exit 1; }
+          docker rmi "$tag" pool-sway:publish >/dev/null
+          docker pull -q "$IMAGE@$digest"
+          argv="$(docker image inspect "$IMAGE@$digest" --format '{{json .Config.Entrypoint}} {{json .Config.Cmd}}')"
+          [ "$argv" = 'null ["/usr/local/bin/desktop-supervisor"]' ] || { echo "unexpected start argv: $argv" >&2; exit 1; }
+          want="$(sha256sum pool/sway/desktop-supervisor | cut -d' ' -f1)"
+          got="$(docker run --rm --network none --entrypoint sha256sum "$IMAGE@$digest" /usr/local/bin/desktop-supervisor | cut -d' ' -f1)"
+          [ "$got" = "$want" ] || { echo "desktop-supervisor in $IMAGE@$digest is $got, not $want" >&2; exit 1; }
+          {
+            echo "### cathedral-desktop Sway pool variant"
+            echo
+            echo "- tag: \`$tag\`"
+            echo "- digest: \`$digest\` ($media)"
+            echo "- tested before push: pool/sway/test-image.sh under gVisor $GVISOR_RELEASE_NOTE"
+            echo "- allowlist argv: \`[\"/usr/local/bin/desktop-supervisor\"]\` (ENTRYPOINT null, CMD only)"
+            echo "- ready probe: \`[\"sh\", \"-c\", \"grep -qx ready /run/desktop/state\"]\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$IMAGE@$digest"
+        env:
+          GVISOR_RELEASE_NOTE: '20261026.0 (systrap, overlay2 none, net-raw)'

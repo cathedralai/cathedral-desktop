@@ -56,6 +56,14 @@ def offline():
           combined_check.tampered_refusal(ValueError("report too short")) is None
           and combined_check.tampered_refusal(RuntimeError("box presented no attestation report")) is None
           and combined_check.tampered_refusal(ConnectionRefusedError()) is None)
+    check("DESKTOP ready gives the uptime, not the end of desktop-up's line",
+          combined_check.desktop_uptime("DESKTOP ready 4.21 vnc-up desktop ready on :1 (1280x800); tigervnc vnc 5901") == "4.21"
+          and combined_check.desktop_uptime("DESKTOP ready 4.21 desktop ready on :1 (1280x800)") == "4.21")
+    try:
+        combined_check.desktop_uptime("DESKTOP ready 4.21 vnc-down desktop ready on :1 (1280x800)")
+        check("DESKTOP ready with vnc-down is refused", False)
+    except RuntimeError:
+        check("DESKTOP ready with vnc-down is refused", True)
     check("NET line with CIDR gives the address", combined_check.net_address(["NET 10.99.9.13/24 via dhcp"]) == "10.99.9.13")
     check("NET: a diagnostic line before the final one is skipped",
           combined_check.net_address(["NET /sbin/x configured nothing, retrying with /sbin/box-dhcp",

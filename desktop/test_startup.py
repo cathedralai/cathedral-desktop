@@ -201,10 +201,112 @@ class StartupTest(unittest.TestCase):
         source = (HERE / "desktop-up").read_text()
         launch = source[source.index("CHILDREN=()"):source.index("foreground_cleanup()")]
         # Execute only the actual launch helper, never the host-mutating desktop script.
+        # `setsid "$@" &` forks first and the child calls setsid() a moment later, so the check waits
+        # up to 2 s for the child to lead its own group instead of reading it once (it raced in CI).
         script = launch + '''\nlaunch sleep 60
-exec "$1" -c 'import os,signal,sys; p=int(sys.argv[1]); assert os.getpgid(p)==p; assert os.waitpid(p,os.WNOHANG)==(0,0); os.killpg(p,signal.SIGTERM); os.waitpid(p,0)' "${CHILDREN[0]}"
+exec "$1" -c '
+import os, signal, sys, time
+p = int(sys.argv[1])
+for _ in range(200):
+    if os.getpgid(p) == p:
+        break
+    time.sleep(0.01)
+assert os.getpgid(p) == p, ("pgid", p, os.getpgid(p))
+assert os.waitpid(p, os.WNOHANG) == (0, 0), "child exited early"
+os.killpg(p, signal.SIGTERM)
+os.waitpid(p, 0)
+' "${CHILDREN[0]}"
 '''
         subprocess.run(["bash", "-c", script, "test", sys.executable], check=True, timeout=5)
+
+    def websockify_argv(self, *args, env=None):
+        """The websockify argv desktop-up launches, from its own argument parsing and launch line.
+
+        Runs only the parsing at the top of desktop-up and the one launch line, with launch() printing
+        its argv into the log the line names (moved to a temporary file). Nothing is started."""
+        source = (HERE / "desktop-up").read_text()
+        head = source[:source.index('if [ "$SERVER" = tigervnc ] && ! command -v Xtigervnc')]
+        lines = [line for line in source.splitlines() if "launch websockify" in line]
+        self.assertEqual(len(lines), 1)
+        log = self.work / "websockify.log"
+        line = lines[0].replace("/run/desktop/websockify.log", str(log))
+        script = head + "\nrunning() { return 1; }\nlaunch() { printf '%s\\n' \"$@\"; }\nWEB=/opt/desktop/web\n" + line + "\n"
+        done = subprocess.run(["bash", "-c", script, "desktop-up", *args], env={**os.environ, **(env or {})},
+                              capture_output=True, text=True, timeout=5)
+        if done.returncode != 0:
+            return done.returncode, done.stderr
+        return 0, log.read_text().splitlines()
+
+    def test_websockify_listens_on_every_address_by_default_as_before(self):
+        self.assertEqual(self.websockify_argv(),
+                         (0, ["websockify", "--web", "/opt/desktop/web", "6080", "localhost:5901"]))
+        self.assertEqual(self.websockify_argv("--foreground", "--vnc-auth", "none"),
+                         (0, ["websockify", "--web", "/opt/desktop/web", "6080", "localhost:5901"]))
+
+    def test_web_listen_binds_websockify_to_that_address(self):
+        pool = ["websockify", "--web", "/opt/desktop/web", "127.0.0.1:6080", "localhost:5901"]
+        self.assertEqual(self.websockify_argv("--foreground", "--vnc-auth", "none", "--web-listen", "127.0.0.1"),
+                         (0, pool))
+        self.assertEqual(self.websockify_argv(env={"DESKTOP_WEB_LISTEN": "127.0.0.1"}), (0, pool))
+        self.assertEqual(self.websockify_argv("--web-listen", "[::1]")[1][3], "[::1]:6080")
+        for bad in ("127.0.0.1:80", "1.2.3.4;id", "a b", "$(id)"):
+            code, err = self.websockify_argv("--web-listen", bad)
+            self.assertEqual(code, 2, bad)
+            self.assertIn("--web-listen must be an address", err)
+
+    def parse_desktop_up(self, *args, env=None):
+        """Parse desktop-up flags/env and return (returncode, dict-of-vars or stderr)."""
+        source = (HERE / "desktop-up").read_text()
+        head = source[:source.index('if [ "$SERVER" = tigervnc ] && ! command -v Xtigervnc')]
+        script = (
+            head
+            + "\nprintf 'TUNNEL=%s\\nVNC_AUTH=%s\\nWEB_LISTEN=%s\\nWEB_SRC=%s\\n' "
+              '"$TUNNEL" "$VNC_AUTH" "$WEB_LISTEN" "$WEB_SRC"\n'
+        )
+        done = subprocess.run(["bash", "-c", script, "desktop-up", *args], env={**os.environ, **(env or {})},
+                              capture_output=True, text=True, timeout=5)
+        if done.returncode != 0:
+            return done.returncode, done.stderr
+        return 0, dict(line.split("=", 1) for line in done.stdout.splitlines() if "=" in line)
+
+    def test_desktop_no_tunnel_env_overrides_tunnel_cmd_and_binds_loopback(self):
+        for val in ("1", "true", "TRUE", "yes", "YES"):
+            code, vals = self.parse_desktop_up("--tunnel", "--foreground", env={"DESKTOP_NO_TUNNEL": val})
+            self.assertEqual(code, 0, val)
+            self.assertEqual(vals, {
+                "TUNNEL": "0",
+                "VNC_AUTH": "none",
+                "WEB_LISTEN": "127.0.0.1",
+                "WEB_SRC": "127.0.0.1:6080",
+            }, val)
+        pool = ["websockify", "--web", "/opt/desktop/web", "127.0.0.1:6080", "localhost:5901"]
+        self.assertEqual(self.websockify_argv("--tunnel", "--foreground", env={"DESKTOP_NO_TUNNEL": "1"}), (0, pool))
+
+    def test_desktop_no_tunnel_allows_explicit_vnc_auth_and_web_listen_overrides(self):
+        code, vals = self.parse_desktop_up(
+            "--tunnel", "--foreground", "--vnc-auth", "password", "--web-listen", "[::1]",
+            env={"DESKTOP_NO_TUNNEL": "1"},
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(vals, {
+            "TUNNEL": "0",
+            "VNC_AUTH": "password",
+            "WEB_LISTEN": "[::1]",
+            "WEB_SRC": "[::1]:6080",
+        })
+
+    def test_no_tunnel_flag_disables_tunnel_and_default_keeps_tunnel_unchanged(self):
+        code, vals = self.parse_desktop_up("--tunnel", "--no-tunnel", "--foreground")
+        self.assertEqual(code, 0)
+        self.assertEqual(vals["TUNNEL"], "0")
+        self.assertEqual(vals["VNC_AUTH"], "none")
+        self.assertEqual(vals["WEB_LISTEN"], "127.0.0.1")
+        for off in ("", "0", "false"):
+            code, vals = self.parse_desktop_up("--tunnel", "--foreground", env={"DESKTOP_NO_TUNNEL": off})
+            self.assertEqual(code, 0, off)
+            self.assertEqual(vals["TUNNEL"], "1", off)
+            self.assertEqual(vals["VNC_AUTH"], "password", off)
+            self.assertEqual(vals["WEB_LISTEN"], "", off)
 
     def test_sigterm_after_ready_stops_children_and_removes_link(self):
         self.link()
