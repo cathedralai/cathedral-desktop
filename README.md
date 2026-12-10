@@ -30,7 +30,7 @@ and cannot run inside a gVisor room. Hyprland headless under gVisor is untested 
 
 ```sh
 # ctcli 0.5.19+, logged in (CTCLI_CONFIG picks the login file)
-./ctdesk new --size sealed-4x8 --hours 2 --tunnel   # create, bootstrap (about 60 s), start, print the one-click URL
+./ctdesk new --hours 2                              # create from the Desktop template, wait for ready, print the one-click URL
 ./ctdesk shot ID                                    # screenshot to ./screen.png and open it
 ./ctdesk act ID -- mousemove 640 400 click 1        # one xdotool action
 ./ctdesk step ID -- mousemove 640 400 click 1       # the action and the screenshot after it, in one exec

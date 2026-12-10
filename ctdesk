@@ -216,11 +216,12 @@ case "$cmd" in
     echo "next: $0 shot $id   |   $0 step $id -- mousemove 640 400 click 1   |   $0 down $id"
     ;;
   up)   id="${1:?ID}"; shift
-        # Image-start rooms are already supervised; only wait for ready. A room with no state file
-        # (older bare-size or sleep-infinity rooms) still starts through exec as before.
+        # Image-start rooms (pid 1 is desktop-up --foreground, then desktop-supervise) are already supervised; only wait for ready.
+        # Any other room (bare-size, sleep-infinity, --image started by exec) runs desktop-up as before,
+        # so up --tunnel and up --restart keep working there.
         for _ in $(seq 1 90); do
-          st="$(ctcli sandbox exec "$id" --timeout 20 -- sh -c 'cat /run/desktop/state 2>/dev/null || echo none' 2>/dev/null | tr -d '\r\n' || true)"
-          if [ "$st" = none ]; then exec ctcli sandbox exec "$id" --timeout 45 -- desktop-up --room "$id" "$@"; fi
+          st="$(ctcli sandbox exec "$id" --timeout 20 -- sh -c 'tr "\\000" " " </proc/1/cmdline 2>/dev/null | grep -qE "desktop-supervise|desktop-up .*--foreground" || { echo exec; exit 0; }; cat /run/desktop/state 2>/dev/null || echo starting' 2>/dev/null | tr -d '\r\n' || true)"
+          if [ "$st" = exec ]; then exec ctcli sandbox exec "$id" --timeout 45 -- desktop-up --room "$id" "$@"; fi
           [ "$st" = ready ] && { echo "desktop already ready (image-start)"; exit 0; }
           [ "$st" = failed ] && die "desktop state=failed"
           [ "$st" = starting ] || [ "$st" = "" ] || die "unexpected desktop state=$st (legacy exec path is retired)"
