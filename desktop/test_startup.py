@@ -336,5 +336,42 @@ sys.exit(m['supervise']([p.pid],work,work/'state',True,ready=lambda:True,interva
             os.kill(int((self.work / "pid").read_text()), 0)
 
 
+retry_loader = importlib.machinery.SourceFileLoader("desktop_tunnel_retry", str(HERE / "desktop-tunnel-retry"))
+retry = importlib.util.module_from_spec(importlib.util.spec_from_loader(retry_loader.name, retry_loader))
+retry_loader.exec_module(retry)
+
+
+class TunnelRetryTest(unittest.TestCase):
+    def test_late_link_keeps_retry_alive_until_its_cloudflared_exits(self):
+        # The supervisor watches this process like a desktop child: returning right after the
+        # link lands would fail the room (#70 review). It must live as long as cloudflared does.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "bin").mkdir()
+            fake = tmp / "bin" / "cloudflared"
+            fake.write_text("#!/bin/sh\necho 'INF https://late-room-1.trycloudflare.com'\nsleep 1\n")
+            fake.chmod(0o755)
+            env_path = f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}"
+            real_run = subprocess.run
+
+            def no_pkill(cmd, *args, **kwargs):
+                # Never pkill real cloudflared processes on the test host.
+                if cmd[:1] == ["pkill"]:
+                    return subprocess.CompletedProcess(cmd, 1)
+                return real_run(cmd, *args, **kwargs)
+
+            with patch.object(retry, "LOG", tmp / "cloudflared.log"), patch.object(retry, "WORK", tmp), \
+                 patch.object(retry.subprocess, "run", side_effect=no_pkill), \
+                 patch.dict(os.environ, {"PATH": env_path}), \
+                 patch.object(sys, "argv", ["desktop-tunnel-retry", "pw", "room1", "1280x800", "x11vnc", "/usr/share/novnc"]):
+                start = time.monotonic()
+                self.assertEqual(retry.main(), 1)
+                elapsed = time.monotonic() - start
+            self.assertGreaterEqual(elapsed, 0.9)
+            data = json.loads((tmp / "desktop.json").read_text())
+            self.assertTrue(data["url"].startswith("https://late-room-1.trycloudflare.com/vnc.html#"))
+            self.assertEqual((tmp / "desktop-url.txt").read_text().strip(), data["url"])
+
+
 if __name__ == "__main__":
     unittest.main()

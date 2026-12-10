@@ -295,11 +295,13 @@ if [ "$TUNNEL" = 1 ]; then
         sleep 0.2
       done
       [ -n "$BASE" ] && break
-      [ "$FG" = 1 ] && [ "$SECONDS" -lt "$TUNNEL_DEADLINE" ] || break
-      # Drop the failed try so the supervisor never watches a pid that already ended.
+      [ "$FG" = 1 ] || break
+      # Drop every failed try, including the last one at the deadline, so the supervisor never
+      # watches a cloudflared that already ended or that desktop-tunnel-retry will replace.
       kill -TERM -- "-$CF_PID" 2>/dev/null || kill -TERM "$CF_PID" 2>/dev/null || true
       wait "$CF_PID" 2>/dev/null
       unset 'CHILDREN[${#CHILDREN[@]}-1]'; CHILDREN=("${CHILDREN[@]}")
+      [ "$SECONDS" -lt "$TUNNEL_DEADLINE" ] || break
       sleep 1
     done
   fi
