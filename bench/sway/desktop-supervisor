@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""PID 1 of the bench desktop image: the spec 2a section 3.1 contract.
+
+Starts Sway (wlroots headless backend, pixman renderer, no input devices) under
+dbus-run-session as uid 10001, then wayvnc on 127.0.0.1:5900, then websockify on
+127.0.0.1:6080 (RFB over WebSocket: the port the hotel's port socket dials, spec 2b).
+
+/run/desktop/state is "starting", then "ready" once the Sway IPC socket answers,
+the VNC port answers an RFB greeting and the WebSocket port answers an upgrade with
+101, or "failed". When Sway, wayvnc or websockify exits, the supervisor stops the
+rest and exits non-zero, so the container ends.
+
+/run/desktop/timing.json keeps each step's time in CLOCK_MONOTONIC seconds. Every
+process in a room (gVisor sandbox) reads the same monotonic clock, so the probe
+(desktop-bench) can measure from the supervisor's start.
+"""
+
+import base64
+import json
+import os
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+T0 = time.monotonic()
+WALL0 = time.time()
+
+UID = GID = 10001
+USER = "desktop"
+HOME = "/home/desktop"
+STATE_DIR = "/run/desktop"
+RUNTIME = f"/run/user/{UID}"
+SWAYSOCK = RUNTIME + "/sway-ipc.sock"
+VNC_HOST = "127.0.0.1"
+VNC_PORT = int(os.environ.get("DESKTOP_VNC_PORT", "5900"))
+WS_PORT = int(os.environ.get("DESKTOP_WS_PORT", "6080"))
+READY_TIMEOUT = float(os.environ.get("DESKTOP_READY_TIMEOUT", "30"))
+STOP_GRACE = 3.0
+POLL = 0.02
+
+
+class Stop(Exception):
+    """SIGTERM or SIGINT: stop the desktop and exit 0."""
+
+
+def log(msg):
+    print(f"desktop-supervisor: {msg}", flush=True)
+
+
+def write_file(name, text):
+    tmp = os.path.join(STATE_DIR, f".{name}.tmp")
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, os.path.join(STATE_DIR, name))
+
+
+timing = {"wall_start": WALL0, "mono_start": T0}
+
+
+def mark(step):
+    timing[step] = time.monotonic()
+
+
+def set_state(state):
+    timing["state"] = state
+    write_file("timing.json", json.dumps(timing, sort_keys=True) + "\n")
+    write_file("state", state + "\n")
+
+
+def user_env(extra=None):
+    env = {
+        "HOME": HOME,
+        "USER": USER,
+        "LOGNAME": USER,
+        "SHELL": "/bin/bash",
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "XDG_RUNTIME_DIR": RUNTIME,
+        "XDG_CURRENT_DESKTOP": "sway",
+        "SWAYSOCK": SWAYSOCK,
+    }
+    env.update(extra or {})
+    return env
+
+
+def spawn(argv, logname, extra_env=None):
+    out = open(os.path.join(STATE_DIR, logname), "ab", buffering=0)
+    return subprocess.Popen(
+        argv,
+        env=user_env(extra_env),
+        cwd=HOME,
+        user=UID,
+        group=GID,
+        extra_groups=[],
+        stdin=subprocess.DEVNULL,
+        stdout=out,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+
+
+def wayland_socket():
+    try:
+        names = os.listdir(RUNTIME)
+    except OSError:
+        return None
+    for name in sorted(names):
+        if name.startswith("wayland-") and not name.endswith(".lock"):
+            return name
+    return None
+
+
+def sway_ipc_answers():
+    """GET_VERSION over the i3 IPC protocol Sway speaks."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(1.0)
+            s.connect(SWAYSOCK)
+            s.sendall(b"i3-ipc" + struct.pack("<II", 0, 7))
+            head = s.recv(14)
+            return len(head) == 14 and head[:6] == b"i3-ipc"
+    except OSError:
+        return False
+
+
+def rfb_greeting():
+    try:
+        with socket.create_connection((VNC_HOST, VNC_PORT), timeout=1.0) as s:
+            data = b""
+            while len(data) < 12:
+                chunk = s.recv(12 - len(data))
+                if not chunk:
+                    return False
+                data += chunk
+            return data.startswith(b"RFB 003.00")
+    except OSError:
+        return False
+
+
+def ws_upgrade():
+    """The WebSocket port answers an RFC 6455 upgrade with 101 (then the socket is dropped)."""
+    key = base64.b64encode(os.urandom(16)).decode()
+    req = (f"GET / HTTP/1.1\r\nHost: {VNC_HOST}:{WS_PORT}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+           f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    try:
+        with socket.create_connection((VNC_HOST, WS_PORT), timeout=1.0) as s:
+            s.sendall(req.encode())
+            head = b""
+            while b"\r\n\r\n" not in head and len(head) < 8192:
+                chunk = s.recv(4096)
+                if not chunk:
+                    return False
+                head += chunk
+            return head.split(b"\r\n", 1)[0].split(b" ")[1:2] == [b"101"]
+    except (OSError, IndexError):
+        return False
+
+
+def reap(children):
+    """Reap every exited child (PID 1 inherits orphans). Return the first exited child we watch."""
+    dead = None
+    while True:
+        try:
+            pid, status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return dead
+        if pid == 0:
+            return dead
+        for name, proc in children.items():
+            if proc.pid == pid and dead is None:
+                proc.returncode = os.waitstatus_to_exitcode(status)
+                dead = name
+
+
+def stop_all(children):
+    for proc in children.values():
+        if proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+    end = time.monotonic() + STOP_GRACE
+    while time.monotonic() < end and any(p.returncode is None for p in children.values()):
+        reap(children)
+        time.sleep(0.05)
+    for proc in children.values():
+        if proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def wait_until(check, children, what):
+    deadline = T0 + READY_TIMEOUT
+    while True:
+        dead = reap(children)
+        if dead:
+            raise RuntimeError(f"{dead} exited (code {children[dead].returncode}) while waiting for {what}")
+        result = check()
+        if result:
+            return result
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"timed out after {READY_TIMEOUT:.0f} s waiting for {what}")
+        time.sleep(POLL)
+
+
+def on_signal(signum, frame):
+    raise Stop()
+
+
+def main():
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    os.makedirs(STATE_DIR, mode=0o755, exist_ok=True)
+    os.makedirs(RUNTIME, mode=0o700, exist_ok=True)
+    os.chown(RUNTIME, UID, GID)
+    os.chmod(RUNTIME, 0o700)
+    set_state("starting")
+    children = {}
+    try:
+        try:
+            children["sway"] = spawn(
+                ["dbus-run-session", "--", "sway"],
+                "sway.log",
+                {"WLR_BACKENDS": "headless", "WLR_RENDERER": "pixman", "WLR_LIBINPUT_NO_DEVICES": "1"},
+            )
+            mark("sway_spawned")
+            display = wait_until(wayland_socket, children, "the Wayland socket")
+            mark("wayland_socket")
+            timing["wayland_display"] = display
+            wait_until(sway_ipc_answers, children, "the Sway IPC socket")
+            mark("sway_ipc")
+            children["wayvnc"] = spawn(
+                ["wayvnc", VNC_HOST, str(VNC_PORT)], "wayvnc.log", {"WAYLAND_DISPLAY": display}
+            )
+            mark("wayvnc_spawned")
+            wait_until(rfb_greeting, children, "an RFB greeting on the VNC port")
+            mark("vnc_greeting")
+            children["websockify"] = spawn(
+                ["websockify", f"{VNC_HOST}:{WS_PORT}", f"{VNC_HOST}:{VNC_PORT}"], "websockify.log"
+            )
+            mark("websockify_spawned")
+            wait_until(ws_upgrade, children, "a 101 on the WebSocket port")
+            mark("ws_101")
+        except RuntimeError as exc:
+            log(f"failed: {exc}")
+            set_state("failed")
+            stop_all(children)
+            return 1
+        set_state("ready")
+        log(f"ready in {timing['ws_101'] - T0:.2f} s (display {display}, VNC {VNC_HOST}:{VNC_PORT}, "
+            f"WebSocket {VNC_HOST}:{WS_PORT})")
+        # Block in waitpid: no wakeups while the desktop is idle. Orphans are reaped here too.
+        while True:
+            try:
+                pid, status = os.waitpid(-1, 0)
+            except ChildProcessError:
+                pid, status = -1, 0
+            dead = next((name for name, p in children.items() if p.pid == pid), None)
+            if pid == -1 or dead:
+                if dead:
+                    children[dead].returncode = os.waitstatus_to_exitcode(status)
+                log(f"{dead or 'every child'} exited; stopping the desktop")
+                set_state("failed")
+                stop_all(children)
+                return 1
+    except Stop:
+        log("stop requested")
+        stop_all(children)
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
