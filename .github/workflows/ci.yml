@@ -66,6 +66,7 @@ jobs:
         run: |
           bash -n desktop/desktop-up desktop/bootstrap tee/rootfs/box-init tee/rootfs/build-desktop-rootfs.sh \
             tee/rootfs/box-dhcp tee/rootfs/initrd-init-desktop tee/rootfs/launch-chip-box.sh
+          python3 -m py_compile desktop/desktop-tunnel-retry
           python desktop/test_startup.py
           python desktop/test_settle_rules.py
       - name: Image CMDs, desktop and pool variants (AB#894)

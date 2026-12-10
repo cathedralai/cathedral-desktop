@@ -113,16 +113,45 @@ class StartupTest(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(process.pid, 0)
 
-    def test_missing_tunnel_url_cannot_report_ready(self):
+    def test_missing_tunnel_url_still_reports_local_ready(self):
+        # Image startup must keep X11 for /exec when the public tunnel is late.
         process = self.child()
-        self.assertEqual(self.run_supervisor([process.pid], ready=lambda: True), 1)
-        self.assertEqual(self.state.read_text(), "failed\n")
+        seen = []
+        real_sleep = time.sleep
+        stop_watch = {"armed": True}
 
-    def test_mismatched_link_files_cannot_report_ready(self):
+        def sleep(seconds):
+            text = self.state.read_text() if self.state.exists() else ""
+            seen.append(text)
+            if stop_watch["armed"] and text == "ready\n":
+                stop_watch["armed"] = False  # shutdown's grace sleeps must not raise
+                raise supervisor.Stopped()
+            real_sleep(0.001)
+
+        with patch.object(supervisor.time, "sleep", side_effect=sleep):
+            self.assertEqual(self.run_supervisor([process.pid], ready=lambda: True), 0)
+        self.assertIn("ready\n", seen)
+        self.assertEqual(self.state.read_text(), "stopped\n")
+
+    def test_mismatched_link_files_still_report_local_ready(self):
         process = self.child()
         self.link()
         (self.work / "desktop-url.txt").write_text("stale")
-        self.assertEqual(self.run_supervisor([process.pid], ready=lambda: True), 1)
+        seen = []
+        real_sleep = time.sleep
+        stop_watch = {"armed": True}
+
+        def sleep(seconds):
+            text = self.state.read_text() if self.state.exists() else ""
+            seen.append(text)
+            if stop_watch["armed"] and text == "ready\n":
+                stop_watch["armed"] = False
+                raise supervisor.Stopped()
+            real_sleep(0.001)
+
+        with patch.object(supervisor.time, "sleep", side_effect=sleep):
+            self.assertEqual(self.run_supervisor([process.pid], ready=lambda: True), 0)
+        self.assertIn("ready\n", seen)
 
     def test_exited_child_is_not_live_even_when_a_zombie(self):
         process = self.child("pass")
@@ -305,6 +334,43 @@ sys.exit(m['supervise']([p.pid],work,work/'state',True,ready=lambda:True,interva
         self.assertFalse((self.work / "desktop.json").exists())
         with self.assertRaises(ProcessLookupError):
             os.kill(int((self.work / "pid").read_text()), 0)
+
+
+retry_loader = importlib.machinery.SourceFileLoader("desktop_tunnel_retry", str(HERE / "desktop-tunnel-retry"))
+retry = importlib.util.module_from_spec(importlib.util.spec_from_loader(retry_loader.name, retry_loader))
+retry_loader.exec_module(retry)
+
+
+class TunnelRetryTest(unittest.TestCase):
+    def test_late_link_keeps_retry_alive_until_its_cloudflared_exits(self):
+        # The supervisor watches this process like a desktop child: returning right after the
+        # link lands would fail the room (#70 review). It must live as long as cloudflared does.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "bin").mkdir()
+            fake = tmp / "bin" / "cloudflared"
+            fake.write_text("#!/bin/sh\necho 'INF https://late-room-1.trycloudflare.com'\nsleep 1\n")
+            fake.chmod(0o755)
+            env_path = f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}"
+            real_run = subprocess.run
+
+            def no_pkill(cmd, *args, **kwargs):
+                # Never pkill real cloudflared processes on the test host.
+                if cmd[:1] == ["pkill"]:
+                    return subprocess.CompletedProcess(cmd, 1)
+                return real_run(cmd, *args, **kwargs)
+
+            with patch.object(retry, "LOG", tmp / "cloudflared.log"), patch.object(retry, "WORK", tmp), \
+                 patch.object(retry.subprocess, "run", side_effect=no_pkill), \
+                 patch.dict(os.environ, {"PATH": env_path}), \
+                 patch.object(sys, "argv", ["desktop-tunnel-retry", "pw", "room1", "1280x800", "x11vnc", "/usr/share/novnc"]):
+                start = time.monotonic()
+                self.assertEqual(retry.main(), 1)
+                elapsed = time.monotonic() - start
+            self.assertGreaterEqual(elapsed, 0.9)
+            data = json.loads((tmp / "desktop.json").read_text())
+            self.assertTrue(data["url"].startswith("https://late-room-1.trycloudflare.com/vnc.html#"))
+            self.assertEqual((tmp / "desktop-url.txt").read_text().strip(), data["url"])
 
 
 if __name__ == "__main__":

@@ -30,7 +30,7 @@ and cannot run inside a gVisor room. Hyprland headless under gVisor is untested 
 
 ```sh
 # ctcli 0.5.19+, logged in (CTCLI_CONFIG picks the login file)
-./ctdesk new --size sealed-4x8 --hours 2 --tunnel   # create, bootstrap (about 60 s), start, print the one-click URL
+./ctdesk new --hours 2                              # create from the Desktop template, wait for ready, print the one-click URL
 ./ctdesk shot ID                                    # screenshot to ./screen.png and open it
 ./ctdesk act ID -- mousemove 640 400 click 1        # one xdotool action
 ./ctdesk step ID -- mousemove 640 400 click 1       # the action and the screenshot after it, in one exec
@@ -100,17 +100,17 @@ fresh tunnel link before reporting ready. This is local readiness, not a check o
 reachability. If a desktop process exits, startup fails, or the container is stopped, the supervisor
 clears the link files and terminates its process groups. It does not print the password-bearing URL.
 
-This source change does not enable image startup in the sealed service. Publication must produce a
-new immutable digest; the measured hotel allowlist must pair that digest with the exact CMD above.
-The API must opt eligible rooms into `start: "image"`, pass `DESKTOP_ROOM` for their room identity,
-and read readiness without starting a second desktop. Until that coordinated cutover, the existing
-API and ctdesk create path overrides CMD with `sleep infinity` and keeps its exec-based startup.
-Do not change the production image pin before the digest, eligible fleet and API startup mode agree.
+Image startup is the supported path: the room CMD is `desktop-up --tunnel --foreground`, the API
+passes `start: "image"` and `DESKTOP_ROOM`, and clients wait for `/run/desktop/state=ready` instead of
+exec'ing `desktop-up`. If the public tunnel is late (egress still opening), the supervisor still
+marks local X11 ready so `/exec`, `xdpyinfo`, and `step` work; `desktop-tunnel-retry` keeps trying
+for the Cloudflare link in the background. Do not use the legacy `sleep infinity` + exec `desktop-up`
+path for new rooms.
 
 Run `python3 desktop/test_startup.py` for isolated readiness, child-exit and signal tests. They do not
 start a real desktop or test a live sealed sandbox. CI builds an unpublished image and, for each display
 server under runc and under gVisor, runs `bash desktop/test-image.sh IMAGE SERVER RUNTIME` (local
-readiness, service failure, missing tunnel, legacy exec; not for kasm) and
+readiness, service failure, offline image-start stays up; not for kasm) and
 `bash desktop/test-image-smoke.sh IMAGE SERVER RUNTIME` (input, screenshots, `step`, wallpaper, the RFB
 password check, switch refusal), all in disposable containers with networking disabled. The published
 digest and the gated service still need their live acceptance run.

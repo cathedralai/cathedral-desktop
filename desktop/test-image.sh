@@ -52,13 +52,19 @@ test "$(timeout 15 docker wait "$name")" = 1
 assert_failed "$name"
 echo 'Local startup and service-exit check passed'
 
-# The declared CMD must fail closed when no tunnel can be issued.
+# Image CMD with no egress: local X11 must stay up for /exec; do not tear down the room.
 name="desktop-no-tunnel-$RANDOM"
 NAMES+=("$name")
-"${RUN[@]}" --name "$name" "$IMAGE" >/dev/null
-test "$(timeout 90 docker wait "$name")" = 1
-assert_failed "$name"
-echo 'Offline tunnel refusal check passed'
+"${RUN[@]}" -e DESKTOP_TUNNEL_WAIT=5 --name "$name" "$IMAGE" >/dev/null
+wait_ready "$name"
+# Past the tunnel deadline the background retry keeps failing; the room must stay ready.
+sleep 15
+docker exec "$name" xdpyinfo -display :1 >/dev/null
+docker exec "$name" pgrep -x "$VNC_PROC" >/dev/null
+docker exec "$name" pgrep -f desktop-tunnel-retry >/dev/null
+test "$(docker inspect "$name" --format '{{.State.Running}}')" = true
+test "$(docker exec "$name" cat /run/desktop/state)" = ready
+echo 'Offline image-start keeps local desktop ready'
 
 # With DESKTOP_NO_TUNNEL=1, the declared CMD skips cloudflared completely, binds loopback 6080,
 # uses no VNC password, and becomes ready even with --network none.
@@ -80,4 +86,5 @@ timeout 60 docker exec "$name" desktop-up >/dev/null
 wait_ready "$name"
 docker exec "$name" xdpyinfo -display :1 >/dev/null
 test "$(docker inspect "$name" --format '{{.State.Running}}')" = true
+echo 'Legacy exec start check passed'
 echo "Desktop image smoke checks passed ($SERVER under $RUNTIME)"

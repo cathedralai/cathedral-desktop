@@ -176,7 +176,10 @@ case "$cmd" in
       [ "$dry" = 1 ] && { image_create "$image" "$size" "$life" "$spend" "$rid" dry; exit; }
       id="$(image_create "$image" "$size" "$life" "$spend" "$rid" live)" || exit 1
     else
-      create=(ctcli --json sandbox create --template "$size" --network internet --lifetime "$life" --wait
+      [ "$size" = sealed-4x8 ] && [ -z "$tunnel" ] || echo "ctdesk: --size and --tunnel apply to --image creates only; the Desktop template sets its own size and tunnel" >&2
+      # Image startup (AB#709): catalog Desktop template runs desktop-up --tunnel --foreground
+      # as the room CMD. Do not create a bare size and exec desktop-up (legacy path).
+      create=(ctcli --json sandbox create --template desktop --lifetime "$life" --wait
               --label owner=ctdesk --label purpose=desktop --request-id "$rid")
       [ -n "$spend" ] && create+=(--max-spend-usd "$spend")
       [ "$dry" = 1 ] && { printf '%q ' "${create[@]}"; echo; exit 0; }
@@ -185,24 +188,49 @@ case "$cmd" in
       [ -n "$id" ] || { echo "$out" >&2; die "create failed"; }
     fi
     t_created=$(date +%s)
-    echo "room $id ($size, ${hours}h, internet${image:+, image $image}): created in $(( t_created - t0 ))s"
-    boot=""
-    if [ -z "$image" ]; then
-      echo "bootstrapping (2-5 min)..."
-      ctcli sandbox exec "$id" --timeout 900 -- bash -c "mkdir -p /work && echo $(payload) | base64 -d | tar xzf - -C /work && bash /work/desktop/bootstrap"
-      boot=", bootstrap $(( $(date +%s) - t_created ))s"
-    fi
+    echo "room $id (desktop image-start, ${hours}h${image:+, image $image}): created in $(( t_created - t0 ))s"
     t_start=$(date +%s)
-    # ctcli 0.6 sends a sealed command only in the foreground for 45 s or less; desktop-up takes about 13 s.
-    ctcli sandbox exec "$id" --timeout 45 -- desktop-up --room "$id" $tunnel
+    if [ -n "$image" ]; then
+      # A pinned custom image may not declare the image-start CMD: start it by exec as before.
+      ctcli sandbox exec "$id" --timeout 45 -- desktop-up --room "$id" $tunnel
+      t_ready=$(date +%s)
+      echo "desktop ready in $(( t_ready - t0 ))s (create $(( t_created - t0 ))s, start $(( t_ready - t_start ))s)"
+      [ -n "$tunnel" ] && "$0" url "$id"
+      echo "next: $0 shot $id   |   $0 step $id -- mousemove 640 400 click 1   |   $0 down $id"
+      exit 0
+    fi
+    # Wait for the image supervisor's local ready (X11/VNC). Do not exec desktop-up.
+    ready=0
+    for _ in $(seq 1 90); do
+      st="$(ctcli sandbox exec "$id" --timeout 20 -- cat /run/desktop/state 2>/dev/null | tr -d '\r\n' || true)"
+      if [ "$st" = ready ]; then ready=1; break; fi
+      if [ "$st" = failed ] || [ "$st" = stopped ]; then
+        die "desktop image-start ended in state=$st"
+      fi
+      sleep 2
+    done
+    [ "$ready" = 1 ] || die "desktop image-start did not become ready"
     t_ready=$(date +%s)
-    echo "desktop ready in $(( t_ready - t0 ))s (create $(( t_created - t0 ))s${boot}, start $(( t_ready - t_start ))s)"
-    [ -n "$tunnel" ] && "$0" url "$id"
+    echo "desktop ready in $(( t_ready - t0 ))s (create $(( t_created - t0 ))s, start $(( t_ready - t_start ))s)"
+    "$0" url "$id"
     echo "next: $0 shot $id   |   $0 step $id -- mousemove 640 400 click 1   |   $0 down $id"
     ;;
-  up)   id="${1:?ID}"; shift; ctcli sandbox exec "$id" --timeout 45 -- desktop-up --room "$id" "$@" ;;
+  up)   id="${1:?ID}"; shift
+        # Image-start rooms (pid 1 is desktop-up --foreground, then desktop-supervise) are already supervised; only wait for ready.
+        # Any other room (bare-size, sleep-infinity, --image started by exec) runs desktop-up as before,
+        # so up --tunnel and up --restart keep working there.
+        for _ in $(seq 1 90); do
+          st="$(ctcli sandbox exec "$id" --timeout 20 -- sh -c 'tr "\\000" " " </proc/1/cmdline 2>/dev/null | grep -qE "desktop-supervise|desktop-up .*--foreground" || { echo exec; exit 0; }; cat /run/desktop/state 2>/dev/null || echo starting' 2>/dev/null | tr -d '\r\n' || true)"
+          if [ "$st" = exec ]; then exec ctcli sandbox exec "$id" --timeout 45 -- desktop-up --room "$id" "$@"; fi
+          [ "$st" = ready ] && { echo "desktop already ready (image-start)"; exit 0; }
+          [ "$st" = failed ] && die "desktop state=failed"
+          [ "$st" = starting ] || [ "$st" = "" ] || die "unexpected desktop state=$st (legacy exec path is retired)"
+          sleep 2
+        done
+        die "desktop did not become ready"
+        ;;
   url)  id="${1:?ID}"
-        echo "url:      $(ctcli sandbox download "$id" /work/desktop-url.txt -o - 2>/dev/null || echo '(no tunnel; run: ctdesk up ID --tunnel)')"
+        echo "url:      $(ctcli sandbox download "$id" /work/desktop-url.txt -o - 2>/dev/null || echo '(tunnel pending; local X11 is still usable via exec)')"
         echo "password: $(ctcli sandbox exec "$id" --timeout 20 -- cat /work/vnc-password 2>/dev/null || echo '(desktop not started)')" ;;
   shot) id="${1:?ID}"; out="${2:-screen.png}"
         ctcli sandbox exec "$id" --timeout 40 -- shot --b64 2>/dev/null | tr -d '\n' | base64 -d > "$out"
