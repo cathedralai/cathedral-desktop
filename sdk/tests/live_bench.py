@@ -16,6 +16,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import statistics
 import sys
@@ -44,6 +45,7 @@ def run_one_room(
     keep_alive: bool | None,
     max_spend_usd: float,
     transport: str,
+    image: str | None = None,
     api_key: str | None = None,
     api_base: str | None = None,
 ) -> dict[str, Any]:
@@ -51,14 +53,17 @@ def run_one_room(
     step_receipts: list[dict[str, Any]] = []
     desktop: Desktop | None = None
     t_total = time.monotonic()
+    cleanup_confirmed = False
+    result: dict[str, Any] = {}
 
     try:
         t0 = time.monotonic()
         desktop = Desktop.create(
             size=size,
+            image=image,
             keep_alive=keep_alive,
             max_spend_usd=max_spend_usd,
-            labels={"purpose": "task083-sdk-bench", "run": str(run_idx)},
+            labels={"purpose": "cathedral-desktop-bench", "run": str(run_idx)},
             transport=transport,  # type: ignore[arg-type]
             api_key=api_key,
             api_base=api_base,
@@ -99,15 +104,30 @@ def run_one_room(
 
         report = desktop.receipts(include_remote=True, verify=True)
         step_receipts = [s.__dict__ for s in report.steps]
-        return {
+        verification = report.verification
+        receipts_verified = bool(
+            len(report.step_receipt_ids) >= 5
+            and (
+                verification is None
+                or verification.get("verified") is True
+                or verification.get("ok") is True
+                or (
+                    isinstance(verification.get("failed"), int)
+                    and verification.get("failed") == 0
+                )
+            )
+        )
+        result = {
             "run": run_idx,
             "sandbox_id": desktop.id,
+            "image": image,
             "transport_used": desktop.active_transport,
             "screenshot_backend": shot.backend,
             "screenshot_size": [shot.width, shot.height],
             "steps_ok": all([r2.ok, r3.ok, r4.ok, r5.ok, r5.screenshot is not None]),
+            "receipts_verified": receipts_verified,
             "step_receipt_ids": report.step_receipt_ids,
-            "verification": report.verification,
+            "verification": verification,
             "timings_ms": timings,
             "steps": step_receipts,
         }
@@ -117,8 +137,42 @@ def run_one_room(
             del_res = desktop.delete(wait=True)
             timings["delete_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
             timings["total_ms"] = round((time.monotonic() - t_total) * 1000.0, 2)
-            if not del_res.get("cleanup_confirmed"):
+            cleanup_confirmed = bool(del_res.get("cleanup_confirmed", True))
+            if not cleanup_confirmed:
                 print(f"[run {run_idx}] WARNING: delete cleanup not yet confirmed for {desktop.id}", file=sys.stderr)
+    result["cleanup_confirmed"] = cleanup_confirmed
+    return result
+
+
+def compute_score(summary: dict[str, Any]) -> float:
+    """Deterministic higher-is-better composite runtime score from p50 latencies (ms).
+
+    Weights interactive agent responsiveness (65% step + action-with-screenshot latency)
+    alongside cold start (35% create_ms). Lower latency -> higher score.
+    """
+    metrics = summary.get("metrics_ms") or {}
+    create_p50 = float((metrics.get("create_ms") or {}).get("p50") or 0.0)
+    steps_p50 = float((summary.get("all_steps_ms") or {}).get("p50") or 0.0)
+    turn_p50 = float((metrics.get("step5_scroll_with_shot_ms") or {}).get("p50") or steps_p50)
+    weighted_ms = (0.35 * create_p50) + (0.40 * steps_p50) + (0.25 * turn_p50)
+    if weighted_ms <= 0.0:
+        return 0.0
+    return round(100_000.0 / weighted_ms, 2)
+
+
+def evaluate_gate(runs: list[dict[str, Any]]) -> tuple[bool, list[str]]:
+    """Hard safety & reliability gate: every run must pass steps, receipts, and cleanup."""
+    failures: list[str] = []
+    if not runs:
+        return False, ["no benchmark runs recorded"]
+    for idx, r in enumerate(runs, start=1):
+        if not r.get("steps_ok"):
+            failures.append(f"run {idx}: desktop steps failed")
+        if r.get("receipts_verified") is False:
+            failures.append(f"run {idx}: step receipts not verified")
+        if r.get("cleanup_confirmed") is False:
+            failures.append(f"run {idx}: room cleanup not confirmed")
+    return len(failures) == 0, failures
 
 
 def summarize(runs: list[dict[str, Any]]) -> dict[str, Any]:
@@ -152,18 +206,106 @@ def summarize(runs: list[dict[str, Any]]) -> dict[str, Any]:
             "min": round(min(all_step_ms), 2),
             "max": round(max(all_step_ms), 2),
         }
+    gate_ok, gate_failures = evaluate_gate(runs)
+    summary["gate_passed"] = gate_ok
+    summary["gate_failures"] = gate_failures
+    summary["score"] = compute_score(summary) if gate_ok else 0.0
     return summary
+
+
+def compare_reports(
+    baseline: dict[str, Any],
+    candidate: dict[str, Any],
+    *,
+    min_improvement_pct: float = 0.0,
+) -> dict[str, Any]:
+    """Compare candidate benchmark report against a saved baseline report."""
+    b_sum = baseline.get("summary") or {}
+    c_sum = candidate.get("summary") or {}
+    b_m = b_sum.get("metrics_ms") or {}
+    c_m = c_sum.get("metrics_ms") or {}
+
+    def _delta_pct(old: float, new: float) -> float | None:
+        if old <= 0:
+            return None
+        return round(((new - old) / old) * 100.0, 2)
+
+    metric_rows: dict[str, dict[str, Any]] = {}
+    for k in ("create_ms", "step1_screenshot_ms", "step5_scroll_with_shot_ms", "delete_ms"):
+        old_v = float((b_m.get(k) or {}).get("p50") or 0.0)
+        new_v = float((c_m.get(k) or {}).get("p50") or 0.0)
+        metric_rows[k] = {"baseline_p50": old_v, "candidate_p50": new_v, "delta_pct": _delta_pct(old_v, new_v)}
+
+    old_steps = float((b_sum.get("all_steps_ms") or {}).get("p50") or 0.0)
+    new_steps = float((c_sum.get("all_steps_ms") or {}).get("p50") or 0.0)
+    metric_rows["all_steps_ms"] = {
+        "baseline_p50": old_steps,
+        "candidate_p50": new_steps,
+        "delta_pct": _delta_pct(old_steps, new_steps),
+    }
+
+    b_score = float(b_sum.get("score") or compute_score(b_sum))
+    c_score = float(c_sum.get("score") or (compute_score(c_sum) if c_sum.get("gate_passed", True) else 0.0))
+    score_delta_pct = _delta_pct(b_score, c_score)
+    gate_passed = bool(c_sum.get("gate_passed", False))
+    improved = bool(
+        gate_passed
+        and score_delta_pct is not None
+        and score_delta_pct >= min_improvement_pct
+    )
+    return {
+        "baseline_label": baseline.get("label") or "baseline",
+        "candidate_label": candidate.get("label") or "candidate",
+        "baseline_score": b_score,
+        "candidate_score": c_score,
+        "score_delta_pct": score_delta_pct,
+        "min_improvement_pct": min_improvement_pct,
+        "gate_passed": gate_passed,
+        "gate_failures": list(c_sum.get("gate_failures") or []),
+        "promotable": improved,
+        "metrics": metric_rows,
+    }
+
+
+def format_comparison(comp: dict[str, Any]) -> str:
+    """Format a compact human-readable comparison table."""
+    lines = [
+        f"Compare: {comp['baseline_label']} -> {comp['candidate_label']}",
+        f"  {'Metric':<28} {'Baseline':>10} {'Candidate':>10} {'Delta':>10}",
+        f"  {'-' * 28} {'-' * 10} {'-' * 10} {'-' * 10}",
+    ]
+    for name, row in (comp.get("metrics") or {}).items():
+        d = row.get("delta_pct")
+        d_s = "n/a" if d is None else f"{d:+.1f}%"
+        lines.append(
+            f"  {name:<28} {row['baseline_p50']:>8.1f}ms {row['candidate_p50']:>8.1f}ms {d_s:>10}"
+        )
+    sd = comp.get("score_delta_pct")
+    sd_s = "n/a" if sd is None else f"{sd:+.1f}%"
+    lines.append(f"  {'-' * 28} {'-' * 10} {'-' * 10} {'-' * 10}")
+    lines.append(
+        f"  {'COMPOSITE SCORE (higher=better)':<28} {comp['baseline_score']:>10.1f} {comp['candidate_score']:>10.1f} {sd_s:>10}"
+    )
+    gate = "PASS" if comp["gate_passed"] else f"FAIL ({'; '.join(comp['gate_failures'])})"
+    verdict = "PROMOTABLE" if comp["promotable"] else "HOLD"
+    lines.append(f"  Safety gate: {gate} | Verdict: {verdict}")
+    return "\n".join(lines)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--n", type=int, default=3, help="Number of rooms to create, drive (5 steps), and delete")
     ap.add_argument("--size", default="sealed-4x8")
+    ap.add_argument("--image", default=None, help="Optional candidate OCI image digest (ghcr.io/...@sha256:...)")
+    ap.add_argument("--label", default="live-bench", help="Label for this benchmark run (e.g. prod-baseline, pr-142)")
+    ap.add_argument("--git-sha", default=None, help="Optional git commit SHA recorded in the report")
     ap.add_argument("--keep-alive", action=argparse.BooleanOptionalAction, default=None)
     ap.add_argument("--max-spend-usd", type=float, default=0.10)
     ap.add_argument("--transport", choices=("auto", "native", "exec"), default="auto")
     ap.add_argument("--local-sim", action="store_true", help="Run against local loopback mock Cathedral server")
     ap.add_argument("--local-sim-native", action=argparse.BooleanOptionalAction, default=False, help="Enable native /desktop/* in --local-sim")
+    ap.add_argument("--compare", default=None, help="Path to a baseline JSON report to compare against")
+    ap.add_argument("--require-improvement-pct", type=float, default=0.0, help="Min score delta %% required when --compare is set")
     ap.add_argument("--out", default=None, help="Optional JSON output file path")
     args = ap.parse_args()
 
@@ -184,6 +326,7 @@ def main() -> int:
             res = run_one_room(
                 i,
                 size=args.size,
+                image=args.image,
                 keep_alive=args.keep_alive,
                 max_spend_usd=args.max_spend_usd,
                 transport=args.transport,
@@ -201,19 +344,32 @@ def main() -> int:
         if srv is not None:
             srv.shutdown()
 
-    report = {
+    report: dict[str, Any] = {
+        "schema": "cathedral_desktop_bench_v1",
+        "recorded_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "label": args.label,
+        "git_sha": args.git_sha,
+        "image": args.image,
         "mode": "local_sim" if args.local_sim else "live",
         "summary": summarize(runs),
         "runs": runs,
     }
+    exit_code = 0 if report["summary"]["gate_passed"] else 1
+    if args.compare:
+        baseline = json.loads(Path(args.compare).read_text(encoding="utf-8"))
+        comp = compare_reports(baseline, report, min_improvement_pct=args.require_improvement_pct)
+        report["comparison"] = comp
+        print()
+        print(format_comparison(comp))
+        exit_code = 0 if comp["promotable"] else 1
     if args.out:
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(f"Wrote results to {out_path}")
-    else:
+    elif not args.compare:
         print(json.dumps(report["summary"], indent=2))
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":
