@@ -220,17 +220,17 @@ def _run_local_http_check(desktop: Desktop, frames_dir: Path, mode: str) -> dict
     steps: list[dict[str, Any]] = []
     cmd = (
         "python3 -c '"
-        "import http.server, json, threading, urllib.request; "
+        "import http.server, json, threading, urllib.request\n"
         "class H(http.server.BaseHTTPRequestHandler):\n"
         "  def do_GET(self):\n"
         "    b=json.dumps({\"status\":\"ready\",\"items\":[1,2,3]}).encode()\n"
         "    self.send_response(200); self.send_header(\"Content-Type\",\"application/json\"); self.end_headers(); self.wfile.write(b)\n"
         "  def log_message(self,*a): pass\n"
-        "s=http.server.HTTPServer((\"127.0.0.1\",0),H); port=s.server_port; "
-        "t=threading.Thread(target=s.handle_request); t.start(); "
-        "d=json.loads(urllib.request.urlopen(f\"http://127.0.0.1:{port}/health\",timeout=5).read()); "
-        "t.join(); s.server_close(); "
-        "assert d[\"status\"]==\"ready\" and sum(d[\"items\"])==6; "
+        "s=http.server.HTTPServer((\"127.0.0.1\",0),H); port=s.server_port\n"
+        "t=threading.Thread(target=s.handle_request); t.start()\n"
+        "d=json.loads(urllib.request.urlopen(f\"http://127.0.0.1:{port}/health\",timeout=5).read())\n"
+        "t.join(); s.server_close()\n"
+        "assert d[\"status\"]==\"ready\" and sum(d[\"items\"])==6\n"
         "print(\"VERIFY_OK\")'"
     )
     ok, rc, out, err, dt, rid = _exec_step(desktop, cmd)
@@ -404,12 +404,14 @@ def run_suite(
         report = desktop.receipts(include_remote=True, verify=True)
         receipt_ids = list(report.step_receipt_ids)
         verification = report.verification
+        chain = verification.get("chain") if isinstance(verification, dict) else None
         receipts_verified = bool(
             len(receipt_ids) >= 5
             and (
                 verification is None
                 or verification.get("verified") is True
                 or verification.get("ok") is True
+                or (isinstance(chain, dict) and chain.get("verified") is True and chain.get("passed", True) is True)
                 or (isinstance(verification.get("failed"), int) and verification.get("failed") == 0)
             )
         )
