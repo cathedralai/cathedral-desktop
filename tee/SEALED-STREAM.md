@@ -96,6 +96,12 @@ closes the stream. Max data frame 64 KiB. Rekey (Noise `REKEY`) every 2^20 frame
 
 A client that cannot verify shows why and sends nothing further.
 
+The browser library (`tee/web/sealed-stream.js`) takes two optional hooks that run after these checks
+and before NK message 1: `verify.checkAttestation` (a caller's own second check, for example that a
+`sealed_screen` key named beside `sealed_stream` is the owner key the caller expects; it throws to
+refuse) and `ticket` as a function of the attested box key (so a ticket or owner grant that names
+`box` can be minted for the key the report vouches for). Nothing reaches the box before both return.
+
 ## Ticket
 
 NK gives the client's first message no freshness from the box, so a captured message 1 could be

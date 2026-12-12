@@ -147,7 +147,13 @@ const frame = (b) => { const h = new Uint8Array(4); new DataView(h.buffer).setUi
 
 export class SealedStream {
   /**
-   * verify: { certs: {ark, ask, vcek?}, allowedMeasurements: [], allowAnyMeasurement?: false, minTcb?: {bl, tee, snp, ucode}, product, fetchVcek?: async (url) => Uint8Array, allowDev?: false }
+   * verify: { certs: {ark, ask, vcek?}, allowedMeasurements: [], allowAnyMeasurement?: false, minTcb?: {bl, tee, snp, ucode}, product, fetchVcek?: async (url) => Uint8Array, allowDev?: false,
+   *           checkAttestation?: async ({ staticKey, box, binding, bindingText, report, certs, attestation }) => void }
+   * checkAttestation runs after every check above passed and before NK message 1; it throws to refuse the box
+   * (a caller's own second verifier, or a check of a key the binding names beside sealed_stream).
+   * ticket: a string, or async ({ box, staticKey, binding, attestation }) => string, called after the box is
+   * verified, so a ticket or grant that names the box's per-boot key (`box`, standard base64 as the binding
+   * spells it) can be minted for the key the report vouches for. Nothing reaches the box before it returns.
    * The box's static key must be bound as sha256(static) in REPORT_DATA[32:64]; REPORT_DATA[0:32] is the
    * TLS SPKI hash from AB#361 (checked only if verify.tlsSpki is given).
    */
@@ -182,13 +188,21 @@ export class SealedStream {
       if (!equal(Uint8Array.from(atob(named.x25519_public_b64), (c) => c.charCodeAt(0)), rs)) throw new Error('binding names a different stream key than the box presented');
       if (verify.tlsSpki && bound.tls_spki_sha256 !== hex(await sha256(verify.tlsSpki))) throw new Error('binding names a different TLS key');
       const binding = { first: await sha256(bindingBytes), second: null };
+      s.certs = certs;
       s.attestation = await verifySnp({ report, certs, product: verify.product, binding, allowedMeasurements: verify.allowedMeasurements || [], allowAnyMeasurement: verify.allowAnyMeasurement === true, minTcb: verify.minTcb });
       s.attestation.binding = bound;
       onstatus(`attested ${s.attestation.measurement.slice(0, 12)}${s.attestation.testMode ? ' (any build accepted)' : ''}`);
     }
+    const box = s.attestation.binding?.sealed_stream?.x25519_public_b64 || btoa(String.fromCharCode(...rs));
+    if (verify?.checkAttestation) {
+      onstatus('checking attestation');
+      await verify.checkAttestation({ staticKey: rs, box, binding: s.attestation.binding || null, bindingText: typeof att.binding === 'string' ? att.binding : null, report, certs: s.certs || null, attestation: s.attestation });
+    }
+    const ticketText = typeof ticket === 'function' ? await ticket({ box, staticKey: rs, binding: s.attestation.binding || null, attestation: s.attestation }) : ticket;
+    if (typeof ticketText !== 'string') throw new Error('ticket must be a string');
     const prologue = cat(te.encode(PROLOGUE), await sha256(report || new Uint8Array(0)));
     const hs = await Handshake.create(prologue, rs);
-    pipe.send(frame(await hs.writeMessage1(te.encode(JSON.stringify({ target, ticket })))));
+    pipe.send(frame(await hs.writeMessage1(te.encode(JSON.stringify({ target, ticket: ticketText })))));
     const ready = JSON.parse(td.decode(await hs.readMessage2(await frames.next())));
     if (!ready.ok) throw new Error(`box refused: ${ready.error}`);
     const { send, recv } = await hs.split();
