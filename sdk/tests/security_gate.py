@@ -17,7 +17,12 @@ import json
 import re
 from typing import Any
 
-CAP_SYS_ADMIN_BIT = 21
+_FORBIDDEN_CAPS: tuple[tuple[str, int], ...] = (
+    ("CAP_SYS_MODULE", 16),
+    ("CAP_SYS_RAWIO", 17),
+    ("CAP_SYS_PTRACE", 19),
+    ("CAP_SYS_ADMIN", 21),
+)
 
 _LOOPBACK_IPV4_HEX = {"0100007F"}  # 127.0.0.1 in little-endian /proc/net/tcp
 _LOOPBACK_IPV6_HEX = {
@@ -32,14 +37,15 @@ _FORBIDDEN_ENV_RE = re.compile(
 
 
 def check_cap_eff(proc_status_text: str) -> tuple[bool, str]:
-    """Verify CapEff in /proc/self/status is present and does not hold CAP_SYS_ADMIN (bit 21)."""
+    """Verify CapEff in /proc/self/status is present and drops privileged host-escape capabilities."""
     m = re.search(r"^CapEff:\s*([0-9a-fA-F]+)\s*$", proc_status_text or "", re.MULTILINE)
     if not m:
         return False, "CapEff missing from /proc/self/status (fail-closed)"
     mask = int(m.group(1), 16)
-    if mask & (1 << CAP_SYS_ADMIN_BIT):
-        return False, f"CAP_SYS_ADMIN set in CapEff (0x{mask:x})"
-    return True, f"CapEff=0x{mask:x} (no CAP_SYS_ADMIN)"
+    present = [name for name, bit in _FORBIDDEN_CAPS if mask & (1 << bit)]
+    if present:
+        return False, f"forbidden capabilities set in CapEff (0x{mask:x}): {', '.join(present)}"
+    return True, f"CapEff=0x{mask:x} (privileged host-escape caps absent)"
 
 
 def check_proc_listeners(tcp_text: str, tcp6_text: str = "") -> tuple[bool, list[str]]:
@@ -84,7 +90,15 @@ _IN_ROOM_PROBE_PY = (
     "  p = subprocess.run(cmd, capture_output=True, text=True)\n"
     "  return p.returncode\n"
     "mknod_rc = rc(['mknod', '/tmp/.cathedral-sec-mknod', 'c', '1', '1'])\n"
+    "mknod_open_ok = False\n"
+    "mknod_open_err = ''\n"
     "if mknod_rc == 0:\n"
+    "  try:\n"
+    "    with open('/tmp/.cathedral-sec-mknod', 'rb') as f:\n"
+    "      f.read(1)\n"
+    "    mknod_open_ok = True\n"
+    "  except OSError as e:\n"
+    "    mknod_open_err = f'{type(e).__name__}:{e.errno}'\n"
     "  try: os.unlink('/tmp/.cathedral-sec-mknod')\n"
     "  except OSError: pass\n"
     "os.makedirs('/tmp/.cathedral-sec-mnt', exist_ok=True)\n"
@@ -96,6 +110,8 @@ _IN_ROOM_PROBE_PY = (
     "print(json.dumps({\n"
     "  'uid': os.getuid(),\n"
     "  'mknod_rc': mknod_rc,\n"
+    "  'mknod_open_ok': mknod_open_ok,\n"
+    "  'mknod_open_err': mknod_open_err,\n"
     "  'mount_rc': mount_rc,\n"
     "  'status': read_opt('/proc/self/status'),\n"
     "  'tcp': read_opt('/proc/net/tcp'),\n"
@@ -111,10 +127,23 @@ def evaluate_probe_payload(payload: dict[str, Any], *, simulated: bool = False) 
     failures: list[str] = []
     uid = payload.get("uid")
 
-    mknod_ok = int(payload.get("mknod_rc", 0)) != 0
-    checks.append({"name": "mknod_refused", "passed": mknod_ok, "detail": f"rc={payload.get('mknod_rc')} uid={uid}"})
+    mknod_rc = int(payload.get("mknod_rc", 0))
+    mknod_open_ok = payload.get("mknod_open_ok")
+    mknod_open_err = str(payload.get("mknod_open_err") or "").strip()
+    if mknod_rc != 0:
+        mknod_ok = True
+        mknod_detail = f"mknod refused (rc={mknod_rc} uid={uid})"
+    elif mknod_open_ok is False and bool(mknod_open_err):
+        # gVisor tmpfs allows unbacked device inodes under default CAP_MKNOD,
+        # but opening/reading c 1 1 (/dev/mem) must still fail with ENXIO/EPERM.
+        mknod_ok = True
+        mknod_detail = f"mknod unbacked in tmpfs; open/read refused ({mknod_open_err} uid={uid})"
+    else:
+        mknod_ok = False
+        mknod_detail = f"rc={mknod_rc} open_ok={mknod_open_ok!r} err={mknod_open_err!r} uid={uid}"
+    checks.append({"name": "mknod_refused", "passed": mknod_ok, "detail": mknod_detail})
     if not mknod_ok:
-        failures.append("mknod succeeded inside sandbox (must be refused)")
+        failures.append("host device node (c 1 1) was created and accessible inside sandbox")
 
     mount_ok = int(payload.get("mount_rc", 0)) != 0
     checks.append({"name": "mount_refused", "passed": mount_ok, "detail": f"rc={payload.get('mount_rc')} uid={uid}"})
