@@ -480,5 +480,84 @@ async function makeResponderPipe() {
     JSON.stringify({ stillLive, closeCount: h.getCloseCount() }));
 }
 
+// Transport pipe closure during fetchVcek, checkAttestation, and ticket terminates open immediately
+// without calling subsequent hooks, sending NK msg 1, or calling pipe.close() again after observed close.
+{
+  const entered = defer(), gate = defer(), done = defer();
+  let attCalls = 0, tCalls = 0, closeCalls = 0;
+  const sent = [];
+  const pipe = {
+    onbytes: null, onclose: null, ready: Promise.resolve(),
+    close() { closeCalls++; this.onclose?.(); },
+    send(b) { sent.push(b); if (sent.length === 1) queueMicrotask(() => this.onbytes?.(frame({ static: enc(staticKey), report: enc(report), binding: bindingText }))); },
+  };
+  const openP = SealedStream.open({
+    pipe, target: 'vnc',
+    verify: {
+      certs: { ark: certs.ark, ask: certs.ask }, allowedMeasurements: [measurement],
+      fetchVcek: async () => { entered.resolve(); await gate.promise; done.resolve(); return certs.vcek; },
+      checkAttestation: async () => { attCalls++; },
+    },
+    ticket: async () => { tCalls++; return 'never'; },
+  }).catch((e) => ({ error: e.message }));
+  await entered.promise;
+  pipe.onclose?.(); // Observed transport closure (no pipe.close() call from client!)
+  const res = await openP;
+  gate.resolve();
+  await done.promise;
+  await new Promise((r2) => setTimeout(r2, 20));
+  check('transport close during fetchVcek terminates open, skips hooks, sends no msg 1, and never calls pipe.close()',
+    /pipe closed/.test(res.error || '') && attCalls === 0 && tCalls === 0 && sent.length === 1 && closeCalls === 0 && pipe.onbytes === null && pipe.onclose === null,
+    JSON.stringify({ res, attCalls, tCalls, liveSent: sent.length, closeCalls }));
+}
+{
+  const entered = defer(), gate = defer(), done = defer();
+  let tCalls = 0, closeCalls = 0;
+  const sent = [];
+  const pipe = {
+    onbytes: null, onclose: null, ready: Promise.resolve(),
+    close() { closeCalls++; this.onclose?.(); },
+    send(b) { sent.push(b); if (sent.length === 1) queueMicrotask(() => this.onbytes?.(frame({ static: enc(staticKey), report: enc(report), binding: bindingText }))); },
+  };
+  const openP = SealedStream.open({
+    pipe, target: 'vnc',
+    verify: { certs, allowedMeasurements: [measurement], checkAttestation: async () => { entered.resolve(); await gate.promise; done.resolve(); } },
+    ticket: async () => { tCalls++; return 'never'; },
+  }).catch((e) => ({ error: e.message }));
+  await entered.promise;
+  pipe.onclose?.();
+  const res = await openP;
+  gate.resolve();
+  await done.promise;
+  await new Promise((r2) => setTimeout(r2, 20));
+  check('transport close during checkAttestation terminates open, skips ticket, sends no msg 1, and never calls pipe.close()',
+    /pipe closed/.test(res.error || '') && tCalls === 0 && sent.length === 1 && closeCalls === 0 && pipe.onbytes === null && pipe.onclose === null,
+    JSON.stringify({ res, tCalls, liveSent: sent.length, closeCalls }));
+}
+{
+  const entered = defer(), gate = defer(), done = defer();
+  let closeCalls = 0;
+  const sent = [];
+  const pipe = {
+    onbytes: null, onclose: null, ready: Promise.resolve(),
+    close() { closeCalls++; this.onclose?.(); },
+    send(b) { sent.push(b); if (sent.length === 1) queueMicrotask(() => this.onbytes?.(frame({ static: enc(staticKey), report: enc(report), binding: bindingText }))); },
+  };
+  const openP = SealedStream.open({
+    pipe, target: 'vnc',
+    verify: { certs, allowedMeasurements: [measurement] },
+    ticket: async () => { entered.resolve(); await gate.promise; done.resolve(); return 'late-grant'; },
+  }).catch((e) => ({ error: e.message }));
+  await entered.promise;
+  pipe.onclose?.();
+  const res = await openP;
+  gate.resolve();
+  await done.promise;
+  await new Promise((r2) => setTimeout(r2, 20));
+  check('transport close during ticket terminates open, blocks msg 1 after release, and never calls pipe.close()',
+    /pipe closed/.test(res.error || '') && sent.length === 1 && closeCalls === 0 && pipe.onbytes === null && pipe.onclose === null,
+    JSON.stringify({ res, liveSent: sent.length, closeCalls }));
+}
+
 console.log(failures ? `${failures} failure(s)` : 'all checks passed');
 process.exit(failures ? 1 : 0);

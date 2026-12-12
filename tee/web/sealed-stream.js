@@ -161,28 +161,45 @@ export class SealedStream {
    */
   static async open({ pipe, target, ticket = '', verify, signal, onstatus = () => {} }) {
     const frames = new Frames();
-    let pipeClosed = false;
+    const openAbort = new AbortController();
+    const openSignal = openAbort.signal;
+    let transportClosed = false;
+    let handlersDetached = false;
+    let closeRequested = false;
     let opened = false;
-    const closePipeOnce = () => {
-      if (pipeClosed) return;
-      pipeClosed = true;
+    const toErr = (r, fallback) => (r instanceof Error ? r : new Error(typeof r === 'string' && r ? r : fallback));
+    const abortErr = () => toErr(openSignal.reason, 'aborted');
+    const detachHandlers = () => {
+      if (handlersDetached) return;
+      handlersDetached = true;
       pipe.onbytes = null;
       pipe.onclose = null;
-      try { pipe.close(); } catch {}
     };
-    const abortErr = () => (signal?.reason instanceof Error ? signal.reason : new Error(typeof signal?.reason === 'string' && signal.reason ? signal.reason : 'aborted'));
-    const checkAborted = () => {
-      if (!signal?.aborted) return;
+    const cleanupFailedOpen = () => {
+      detachHandlers();
+      if (!transportClosed && !closeRequested) {
+        closeRequested = true;
+        try { pipe.close(); } catch {}
+      }
+    };
+    const terminateOpen = (err, { fromTransport = false } = {}) => {
+      if (fromTransport) transportClosed = true;
+      const reason = toErr(err, fromTransport ? 'pipe closed' : 'aborted');
+      if (!openSignal.aborted) openAbort.abort(reason);
+      frames.fail(reason);
+      cleanupFailedOpen();
+    };
+    const checkOpenAlive = () => {
+      if (!openSignal.aborted) return;
       const e = abortErr();
       frames.fail(e);
-      closePipeOnce();
+      cleanupFailedOpen();
       throw e;
     };
-    // Deferred thunk runner: checks signal before starting fn, rejects immediately on abort,
-    // and consumes late rejections/synchronous throws so cancellation never leaks unhandled rejections.
-    const runWithAbort = (fn) => {
-      checkAborted();
-      if (!signal) return Promise.resolve().then(fn);
+    // Unified opening-scoped runner: terminates on EITHER caller signal OR transport pipe closure,
+    // rechecks openSignal inside the queued continuation before invoking fn, and consumes late rejections.
+    const runWithOpenAbort = (fn) => {
+      checkOpenAlive();
       return new Promise((resolve, reject) => {
         let settled = false;
         const onStop = () => {
@@ -190,41 +207,42 @@ export class SealedStream {
           settled = true;
           reject(abortErr());
         };
-        signal.addEventListener('abort', onStop, { once: true });
+        openSignal.addEventListener('abort', onStop, { once: true });
         Promise.resolve()
           .then(() => {
-            if (signal.aborted) throw abortErr();
+            if (openSignal.aborted) throw abortErr();
             return fn();
           })
           .then(
-          (v) => {
-            signal.removeEventListener('abort', onStop);
-            if (!settled) { settled = true; resolve(v); }
-          },
-          (e) => {
-            signal.removeEventListener('abort', onStop);
-            if (!settled) { settled = true; reject(e); }
-          },
-        );
+            (v) => {
+              openSignal.removeEventListener('abort', onStop);
+              if (!settled) { settled = true; resolve(v); }
+            },
+            (e) => {
+              openSignal.removeEventListener('abort', onStop);
+              if (!settled) { settled = true; reject(e); }
+            },
+          );
       });
     };
-    const onAbort = () => {
-      frames.fail(abortErr());
-      closePipeOnce();
-    };
+    const onExternalAbort = () => terminateOpen(toErr(signal?.reason, 'aborted'));
     if (signal) {
-      if (signal.aborted) { closePipeOnce(); throw abortErr(); }
-      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) {
+        const e = toErr(signal.reason, 'aborted');
+        terminateOpen(e);
+        throw e;
+      }
+      signal.addEventListener('abort', onExternalAbort, { once: true });
     }
     try {
       pipe.onbytes = (b) => frames.push(b);
-      pipe.onclose = () => frames.fail(new Error('pipe closed'));
+      pipe.onclose = () => terminateOpen(new Error('pipe closed'), { fromTransport: true });
       const s = new SealedStream(pipe, frames);
       onstatus('hello');
-      checkAborted();
+      checkOpenAlive();
       pipe.send(frame(te.encode(JSON.stringify({ v: 1 }))));
       const att = JSON.parse(td.decode(await frames.next()));
-      checkAborted();
+      checkOpenAlive();
       if (att.error) throw new Error(`box: ${att.error}`);
       const rs = b64u.dec(att.static);
       const report = att.report ? b64u.dec(att.report) : null;
@@ -232,6 +250,7 @@ export class SealedStream {
         if (!verify?.allowDev) throw new Error('box presented no attestation report');
         s.attestation = { ok: false, dev: true };
         onstatus('dev box, no attestation');
+        checkOpenAlive();
       } else {
         onstatus('verifying report');
         const rep = parseReport(report);
@@ -241,11 +260,11 @@ export class SealedStream {
           else if (att.certs?.[k]) certs[k] = b64u.dec(att.certs[k]);
         }
         if (!certs.vcek && verify.fetchVcek) {
-          const fetched = await runWithAbort(() => verify.fetchVcek(kdsVcekUrl(rep, verify.product), { signal: signal || null }));
-          checkAborted();
+          const fetched = await runWithOpenAbort(() => verify.fetchVcek(kdsVcekUrl(rep, verify.product), { signal: openSignal }));
+          checkOpenAlive();
           if (fetched) certs.vcek = new Uint8Array(fetched);
         }
-        checkAborted();
+        checkOpenAlive();
         // REPORT_DATA = sha256(canonical(binding)) || zeros; the binding names the stream key and the TLS key.
         if (typeof att.binding !== 'string') throw new Error('box presented no key binding');
         const bindingBytes = te.encode(att.binding);
@@ -259,9 +278,9 @@ export class SealedStream {
         s.certs = certs;
         s.attestation = await verifySnp({ report, certs, product: verify.product, binding, allowedMeasurements: verify.allowedMeasurements || [], allowAnyMeasurement: verify.allowAnyMeasurement === true, minTcb: verify.minTcb });
         s.attestation.binding = bound;
-        checkAborted();
+        checkOpenAlive();
         onstatus(`attested ${s.attestation.measurement.slice(0, 12)}${s.attestation.testMode ? ' (any build accepted)' : ''}`);
-        checkAborted();
+        checkOpenAlive();
       }
       // Snapshot verified inputs and derive the handshake prologue before running caller hooks,
       // passing independent copies so callback mutation cannot alter handshake or stored state.
@@ -273,9 +292,9 @@ export class SealedStream {
       const snapCerts = () => (s.certs ? structuredClone(s.certs) : null);
       const snapAttestation = () => structuredClone(s.attestation);
       if (verify?.checkAttestation) {
-        checkAborted();
+        checkOpenAlive();
         onstatus('checking attestation');
-        await runWithAbort(() => verify.checkAttestation({
+        await runWithOpenAbort(() => verify.checkAttestation({
           staticKey: verifiedRs.slice(),
           box,
           binding: snapBinding(),
@@ -283,43 +302,44 @@ export class SealedStream {
           report: verifiedReport ? verifiedReport.slice() : null,
           certs: snapCerts(),
           attestation: snapAttestation(),
-          signal: signal || null,
+          signal: openSignal,
         }));
-        checkAborted();
+        checkOpenAlive();
       }
       const ticketText = typeof ticket === 'function'
-        ? await runWithAbort(() => ticket({
+        ? await runWithOpenAbort(() => ticket({
             box,
             staticKey: verifiedRs.slice(),
             binding: snapBinding(),
             attestation: snapAttestation(),
-            signal: signal || null,
+            signal: openSignal,
           }))
         : ticket;
-      checkAborted();
+      checkOpenAlive();
       if (typeof ticketText !== 'string') throw new Error('ticket must be a string');
       const hs = await Handshake.create(prologue, verifiedRs);
       const msg1 = await hs.writeMessage1(te.encode(JSON.stringify({ target, ticket: ticketText })));
-      checkAborted();
+      checkOpenAlive();
       pipe.send(frame(msg1));
       const ready = JSON.parse(td.decode(await hs.readMessage2(await frames.next())));
-      checkAborted();
+      checkOpenAlive();
       if (!ready.ok) throw new Error(`box refused: ${ready.error}`);
       const { send, recv } = await hs.split();
-      checkAborted();
+      checkOpenAlive();
       s.send_ = send; s.recv_ = recv; s.target = target;
       onstatus(`open ${target}`);
-      checkAborted();
-      // Ownership transfers atomically only after the final status callback returns and signal is still live.
-      signal?.removeEventListener('abort', onAbort);
+      checkOpenAlive();
+      // Transfer ownership atomically to the returned stream: opening-scoped signal and onclose terminate here.
+      signal?.removeEventListener('abort', onExternalAbort);
+      pipe.onclose = () => frames.fail(new Error('pipe closed'));
       opened = true;
       s.loop();
       return s;
     } finally {
-      signal?.removeEventListener('abort', onAbort);
+      signal?.removeEventListener('abort', onExternalAbort);
       if (!opened) {
         frames.fail(new Error('open failed'));
-        closePipeOnce();
+        cleanupFailedOpen();
       }
     }
   }
