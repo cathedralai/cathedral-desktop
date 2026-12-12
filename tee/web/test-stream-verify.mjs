@@ -27,7 +27,7 @@ const measurement = Array.from(report.slice(0x90, 0xc0), (b) => b.toString(16).p
 const enc = (b) => btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const rawFrame = (body) => { const out = new Uint8Array(4 + body.length); new DataView(out.buffer).setUint32(0, body.length); out.set(body, 4); return out; };
 const frame = (obj) => rawFrame(te.encode(JSON.stringify(obj)));
-const decodeJsonFrame = (b) => { const n = new DataView(b.buffer, b.byteOffset).getUint32(0); return JSON.parse(td.decode(b.slice(4, 4 + n))); };
+const decodeJsonFrame = (b) => { const n = new DataView(b.buffer, b.byteOffset).getUint32(0); if (b.length !== 4 + n) throw new Error(`trailing bytes: ${b.length} !== ${4 + n}`); return JSON.parse(td.decode(b.slice(4, 4 + n))); };
 const cat = (...parts) => {
   const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
   let o = 0;
@@ -526,11 +526,11 @@ async function makeResponderPipe() {
   }).catch((e) => ({ error: e.message }));
   await entered.promise;
   pipe.onclose?.();
-  const res = await openP;
   gate.resolve();
   await done.promise;
+  const res = await openP;
   await new Promise((r2) => setTimeout(r2, 20));
-  check('transport close during checkAttestation terminates open, skips ticket, sends no msg 1, and never calls pipe.close()',
+  check('transport close during checkAttestation terminates open before ticket, sends no msg 1, and never calls pipe.close()',
     /pipe closed/.test(res.error || '') && tCalls === 0 && sent.length === 1 && closeCalls === 0 && pipe.onbytes === null && pipe.onclose === null,
     JSON.stringify({ res, tCalls, liveSent: sent.length, closeCalls }));
 }
@@ -640,6 +640,60 @@ async function makeResponderPipe() {
     abortedDuringMsg1 && /abort-during-writeMessage1/.test(err || '') && h.sent.length === 1 && h.getCloseCount() === 1,
     JSON.stringify({ abortedDuringMsg1, err, liveSent: h.sent.length, closeCount: h.getCloseCount() }));
 }
+
+// Runtime without AbortSignal.any() must fail closed before HELLO with pipe cleanup when signal is supplied.
+{
+  const origAny = AbortSignal.any;
+  const ac = new AbortController();
+  let attCalls = 0, tCalls = 0;
+  const h = makeHookPipe();
+  let err = null;
+  try {
+    Object.defineProperty(AbortSignal, 'any', { value: undefined, configurable: true, writable: true });
+    await SealedStream.open({
+      pipe: h.pipe, target: 'vnc', signal: ac.signal,
+      verify: { certs, allowedMeasurements: [measurement], checkAttestation: async () => { attCalls++; } },
+      ticket: async () => { tCalls++; return 'never'; },
+    });
+  } catch (e) {
+    err = e.message;
+  } finally {
+    Object.defineProperty(AbortSignal, 'any', { value: origAny, configurable: true, writable: true });
+  }
+  check('missing AbortSignal.any fails closed before HELLO with cleanup when signal is supplied',
+    /AbortSignal\.any is required/.test(err || '') && h.sent.length === 0 && attCalls === 0 && tCalls === 0 && h.getCloseCount() === 1,
+    JSON.stringify({ err, sent: h.sent.length, attCalls, tCalls, closeCount: h.getCloseCount() }));
+}
+
+// Async checkAttestation refusal must NOT be masked as pipe closed if transport closes concurrently!
+{
+  const entered = defer(), gate = defer();
+  let tCalls = 0;
+  const sent = [];
+  const pipe = {
+    onbytes: null, onclose: null, ready: Promise.resolve(),
+    close() { this.onclose?.(); },
+    send(b) { sent.push(b); if (sent.length === 1) queueMicrotask(() => this.onbytes?.(frame({ static: enc(staticKey), report: enc(report), binding: bindingText }))); },
+  };
+  const openP = SealedStream.open({
+    pipe, target: 'vnc',
+    verify: {
+      certs, allowedMeasurements: [measurement],
+      checkAttestation: async () => { entered.resolve(); await gate.promise; throw new Error('owner pin mismatch'); },
+    },
+    ticket: async () => { tCalls++; return 'never'; },
+  }).catch((e) => ({ error: e.message }));
+  await entered.promise;
+  pipe.onclose?.();
+  gate.resolve();
+  const res = await openP;
+  check('async checkAttestation refusal is preserved over concurrent transport close',
+    /owner pin mismatch/.test(res.error || '') && tCalls === 0 && sent.length === 1,
+    JSON.stringify({ res, tCalls, liveSent: sent.length }));
+}
+
+await new Promise((r2) => setTimeout(r2, 20));
+check('zero unhandled promise rejections across entire suite', unhandledRejections === 0, JSON.stringify({ unhandledRejections }));
 
 console.log(failures ? `${failures} failure(s)` : 'all checks passed');
 process.exit(failures ? 1 : 0);

@@ -166,14 +166,25 @@ export class SealedStream {
     const privateSignal = privateAbort.signal;
     const hookAbort = new AbortController();
     const hookSignal = hookAbort.signal;
-    // Observe caller cancellation via a private dependent AbortSignal.any([signal]) so an earlier
-    // listener calling stopImmediatePropagation() on the caller's signal cannot block our listener.
-    const externalWatch = signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal]) : signal;
+    // Require AbortSignal.any() whenever a caller supplies a signal so an earlier listener calling
+    // stopImmediatePropagation() on the caller's signal cannot suppress cancellation.
+    if (signal && typeof AbortSignal?.any !== 'function') {
+      try { pipe.close(); } catch {}
+      throw new Error('AbortSignal.any is required when signal is provided');
+    }
+    const externalWatch = signal ? AbortSignal.any([signal]) : null;
     let transportClosed = false;
     let handlersDetached = false;
     let closeRequested = false;
     let opened = false;
-    const toErr = (r, fallback) => (r instanceof Error ? r : new Error(typeof r === 'string' && r ? r : fallback));
+    const toErr = (r, fallback) => {
+      try {
+        if (r instanceof Error) return r;
+        if (typeof r === 'string' && r) return new Error(r);
+      } catch {}
+      return new Error(fallback);
+    };
+    const copyBytes = (v) => (v instanceof Uint8Array ? v.slice() : new Uint8Array(v).slice());
     const abortErr = () => toErr(privateSignal.reason, 'aborted');
     const detachHandlers = () => {
       if (handlersDetached) return;
@@ -206,28 +217,36 @@ export class SealedStream {
     };
     // Unified opening-scoped runner: listens only on privateSignal (immune to hook stopImmediatePropagation),
     // rechecks checkOpenAlive() inside the queued continuation before invoking fn, and consumes late rejections.
-    const runWithOpenAbort = (fn) => {
-      checkOpenAlive();
+    const runWithOpenAbort = (fn, { allowTransportFinish = false } = {}) => {
+      const watchSig = allowTransportFinish ? externalWatch : privateSignal;
+      const checkBefore = () => {
+        if (allowTransportFinish) {
+          if (signal?.aborted) checkOpenAlive();
+        } else {
+          checkOpenAlive();
+        }
+      };
+      checkBefore();
       return new Promise((resolve, reject) => {
         let settled = false;
         const onStop = () => {
           if (settled) return;
           settled = true;
-          reject(abortErr());
+          reject(allowTransportFinish ? toErr(signal?.reason, 'aborted') : abortErr());
         };
-        privateSignal.addEventListener('abort', onStop, { once: true });
+        watchSig?.addEventListener('abort', onStop, { once: true });
         Promise.resolve()
           .then(() => {
-            checkOpenAlive();
+            checkBefore();
             return fn();
           })
           .then(
             (v) => {
-              privateSignal.removeEventListener('abort', onStop);
+              watchSig?.removeEventListener('abort', onStop);
               if (!settled) { settled = true; resolve(v); }
             },
             (e) => {
-              privateSignal.removeEventListener('abort', onStop);
+              watchSig?.removeEventListener('abort', onStop);
               if (!settled) { settled = true; reject(e); }
             },
           );
@@ -266,15 +285,15 @@ export class SealedStream {
         const rep = parseReport(report);
         const certs = {};
         for (const k of ['vcek', 'ask', 'ark']) {
-          if (verify.certs?.[k]) certs[k] = new Uint8Array(verify.certs[k]);
+          if (verify.certs?.[k]) certs[k] = copyBytes(verify.certs[k]);
           else if (att.certs?.[k]) certs[k] = b64u.dec(att.certs[k]);
         }
         if (!certs.vcek && verify.fetchVcek) {
           const fetched = await runWithOpenAbort(() => verify.fetchVcek(kdsVcekUrl(rep, verify.product), { signal: hookSignal }));
           checkOpenAlive();
-          if (fetched) certs.vcek = new Uint8Array(fetched);
+          if (fetched) certs.vcek = copyBytes(fetched);
         }
-        checkOpenAlive();
+        if (signal?.aborted) checkOpenAlive();
         // REPORT_DATA = sha256(canonical(binding)) || zeros; the binding names the stream key and the TLS key.
         if (typeof att.binding !== 'string') throw new Error('box presented no key binding');
         const bindingBytes = te.encode(att.binding);
@@ -302,7 +321,7 @@ export class SealedStream {
       const snapCerts = () => (s.certs ? structuredClone(s.certs) : null);
       const snapAttestation = () => structuredClone(s.attestation);
       if (verify?.checkAttestation) {
-        checkOpenAlive();
+        if (signal?.aborted) checkOpenAlive();
         onstatus('checking attestation');
         await runWithOpenAbort(() => verify.checkAttestation({
           staticKey: verifiedRs.slice(),
@@ -313,7 +332,7 @@ export class SealedStream {
           certs: snapCerts(),
           attestation: snapAttestation(),
           signal: hookSignal,
-        }));
+        }), { allowTransportFinish: true });
         checkOpenAlive();
       }
       const ticketText = typeof ticket === 'function'
