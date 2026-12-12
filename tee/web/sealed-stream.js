@@ -190,6 +190,7 @@ export class SealedStream {
       cleanupFailedOpen();
     };
     const checkOpenAlive = () => {
+      if (signal?.aborted && !openSignal.aborted) terminateOpen(toErr(signal.reason, 'aborted'));
       if (!openSignal.aborted) return;
       const e = abortErr();
       frames.fail(e);
@@ -242,7 +243,9 @@ export class SealedStream {
       checkOpenAlive();
       pipe.send(frame(te.encode(JSON.stringify({ v: 1 }))));
       const att = JSON.parse(td.decode(await frames.next()));
-      checkOpenAlive();
+      // Only stop immediately here if the caller explicitly cancelled; do not let an immediate
+      // peer close mask an already-delivered invalid/unattested ATTEST frame as a retryable pipe close.
+      if (signal?.aborted) checkOpenAlive();
       if (att.error) throw new Error(`box: ${att.error}`);
       const rs = b64u.dec(att.static);
       const report = att.report ? b64u.dec(att.report) : null;
