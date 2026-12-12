@@ -1,20 +1,20 @@
-/* Omarchy's bar layout in its Tokyo Night colors: workspaces left, clock centre, stats right. */
+/* Cathedral Sway top bar + floating dock: translucent obsidian glass, antique-gold hairline, alabaster ink. */
 * { font-family: "JetBrains Mono"; font-size: 12px; border: none; border-radius: 0; min-height: 0; }
-window#waybar.top { background: #1a1b26; color: #a9b1d6; }
-#workspaces button { padding: 0 7px; color: #565f89; background: transparent; }
-#workspaces button.focused { color: #c0caf5; }
-#workspaces button:hover { background: #24283b; box-shadow: none; }
-#custom-browser, #custom-terminal { padding: 0 10px; margin-left: 4px; color: #c0caf5; background: #24283b; border-radius: 4px; }
-#custom-browser:hover, #custom-terminal:hover { background: #414868; color: #7aa2f7; }
-#clock { color: #c0caf5; }
-#cpu, #memory { padding: 0 10px; color: #a9b1d6; }
+window#waybar.top { background: rgba(9, 10, 14, 0.84); color: #E2DFD7; border-bottom: 1px solid rgba(232, 204, 148, 0.22); }
+#workspaces button { padding: 0 9px; color: #8A8F9B; background: transparent; }
+#workspaces button.focused { color: #F5F2EB; border-bottom: 2px solid #D4B07A; }
+#workspaces button:hover { background: rgba(255, 255, 255, 0.06); box-shadow: none; }
+#custom-browser, #custom-terminal { padding: 0 12px; margin: 3px 0 3px 6px; color: #F2EFE8; background: rgba(255, 255, 255, 0.07); border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 999px; }
+#custom-browser:hover, #custom-terminal:hover { background: rgba(232, 204, 148, 0.20); border-color: rgba(232, 204, 148, 0.45); color: #F8E5B8; }
+#clock { color: #F5F2EB; font-weight: 500; }
+#cpu, #memory { padding: 0 10px; color: #A1A1A8; }
 
-/* macOS-style dock: a floating rounded tray along the bottom; pinned apps, then open windows. */
+/* Floating glass dock along the bottom. */
 window#waybar.dock { background: transparent; }
-window#waybar.dock .modules-center { background: rgba(36, 40, 59, 0.85); border: 1px solid rgba(122, 162, 247, 0.30); border-radius: 18px; padding: 4px 8px; margin-bottom: 8px; }
+window#waybar.dock .modules-center { background: rgba(14, 17, 24, 0.82); border: 1px solid rgba(232, 204, 148, 0.30); border-radius: 18px; padding: 5px 12px; margin-bottom: 10px; }
 window#waybar.dock #image { padding: 0 7px; }
-window#waybar.dock #image:hover { background: rgba(122, 162, 247, 0.15); border-radius: 10px; }
-#taskbar { margin-left: 8px; padding-left: 8px; border-left: 1px solid #414868; }
-#taskbar button { padding: 0 6px; background: transparent; border-bottom: 3px solid transparent; }
-#taskbar button.active { border-bottom: 3px solid #7aa2f7; }
-#taskbar button:hover { background: rgba(122, 162, 247, 0.15); box-shadow: none; }
+window#waybar.dock #image:hover { background: rgba(232, 204, 148, 0.18); border-radius: 12px; }
+#taskbar { margin-left: 8px; padding-left: 8px; border-left: 1px solid rgba(255, 255, 255, 0.14); }
+#taskbar button { padding: 0 6px; background: transparent; border-bottom: 2px solid transparent; }
+#taskbar button.active { border-bottom: 2px solid #D4B07A; }
+#taskbar button:hover { background: rgba(232, 204, 148, 0.16); box-shadow: none; }
