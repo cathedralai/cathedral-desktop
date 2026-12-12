@@ -136,7 +136,7 @@ class Frames {
       if (w) w.resolve(frame); else this.queue.push(frame);
     }
   }
-  fail(err) { this.closed = true; this.err = err; for (const w of this.waiters.splice(0)) w.reject(err); }
+  fail(err) { if (this.closed) return; this.closed = true; this.err = err; for (const w of this.waiters.splice(0)) w.reject(err); }
   next() {
     if (this.queue.length) return Promise.resolve(this.queue.shift());
     if (this.closed) return Promise.reject(this.err || new Error('closed'));
@@ -332,8 +332,10 @@ export class SealedStream {
       checkOpenAlive();
       pipe.send(frame(msg1));
       const ready = JSON.parse(td.decode(await hs.readMessage2(await frames.next())));
-      checkOpenAlive();
+      // Preserve an authenticated guest refusal even if the peer closes the socket immediately after msg 2.
+      if (signal?.aborted) checkOpenAlive();
       if (!ready.ok) throw new Error(`box refused: ${ready.error}`);
+      checkOpenAlive();
       const { send, recv } = await hs.split();
       checkOpenAlive();
       s.send_ = send; s.recv_ = recv; s.target = target;
