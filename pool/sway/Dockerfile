@@ -26,11 +26,11 @@ LABEL org.opencontainers.image.source="https://github.com/cathedralai/cathedral-
 # The exact package versions go into the image, so a room names what it ran.
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      sway wayvnc websockify foot waybar chromium python3 \
+      sway swaybg wayvnc websockify foot waybar chromium python3 \
       dbus-daemon dbus-bin dbus-session-bus-common \
       fonts-jetbrains-mono fonts-dejavu-core fonts-font-awesome ca-certificates \
  && fc-cache -f >/dev/null \
- && mkdir -p /usr/share/desktop-pool \
+ && mkdir -p /usr/share/desktop-pool /usr/share/cathedral \
  && dpkg-query -W -f '${Package}\t${Version}\n' > /usr/share/desktop-pool/packages.tsv \
  && rm -rf /var/lib/apt/lists/* \
  && useradd -u 10001 -m -s /bin/bash desktop
@@ -38,9 +38,10 @@ RUN apt-get update \
 COPY sway.conf /etc/sway/config
 COPY waybar/ /etc/xdg/waybar/
 COPY foot.ini /etc/xdg/foot/foot.ini
+COPY cathedral-wallpaper.jpg /usr/share/cathedral/wallpaper.jpg
 COPY desktop-supervisor /usr/local/bin/
 RUN chmod 755 /usr/local/bin/desktop-supervisor \
- && for b in dbus-run-session sway wayvnc websockify foot waybar chromium python3; do \
+ && for b in dbus-run-session sway swaybg wayvnc websockify foot waybar chromium python3; do \
       command -v "$b" >/dev/null || { echo "missing $b" >&2; exit 1; }; \
     done
 

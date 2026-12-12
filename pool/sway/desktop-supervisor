@@ -45,7 +45,7 @@ CHROMIUM_USER_DATA_DIR_ENV = "DESKTOP_CHROMIUM_USER_DATA_DIR"
 CHROMIUM_PROFILE_DIR = "/work/.config/chromium"
 CHROMIUM_SINGLETON_FILES = ("SingletonLock", "SingletonCookie", "SingletonSocket")
 STOP_GRACE = 3.0
-POLL = 0.02
+POLL = 0.01
 
 
 def persist_profile_enabled(environ=None):
@@ -342,6 +342,12 @@ def main():
                 sway_env,
             )
             mark("sway_spawned")
+            # Start websockify in parallel with Sway so Python's ~150-250ms startup overlaps
+            # Sway/wayvnc boot (websockify only dials VNC_PORT once a WebSocket client connects).
+            children["websockify"] = spawn(
+                ["websockify", f"{VNC_HOST}:{WS_PORT}", f"{VNC_HOST}:{VNC_PORT}"], "websockify.log"
+            )
+            mark("websockify_spawned")
             display = wait_until(wayland_socket, children, "the Wayland socket")
             mark("wayland_socket")
             timing["wayland_display"] = display
@@ -353,10 +359,6 @@ def main():
             mark("wayvnc_spawned")
             wait_until(rfb_greeting, children, "an RFB greeting on the VNC port")
             mark("vnc_greeting")
-            children["websockify"] = spawn(
-                ["websockify", f"{VNC_HOST}:{WS_PORT}", f"{VNC_HOST}:{VNC_PORT}"], "websockify.log"
-            )
-            mark("websockify_spawned")
             wait_until(ws_upgrade, children, "a 101 on the WebSocket port")
             mark("ws_101")
         except RuntimeError as exc:
