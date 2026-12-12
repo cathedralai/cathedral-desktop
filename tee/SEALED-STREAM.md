@@ -100,7 +100,7 @@ The browser library (`tee/web/sealed-stream.js`) takes two optional hooks that r
 and before NK message 1: `verify.checkAttestation` (a caller's own second check, for example that a
 `sealed_screen` key named beside `sealed_stream` is the owner key the caller expects; it throws to
 refuse) and `ticket` as a function of the attested box key (so a ticket or owner grant that names
-`box` can be minted for the key the report vouches for). Nothing reaches the box before both return.
+`box` can be minted for the key the report vouches for). Only the initial unauthenticated HELLO precedes verification; neither NK message 1 nor any ticket or grant reaches the box before both return.
 
 ## Ticket
 
