@@ -526,11 +526,12 @@ async function makeResponderPipe() {
   }).catch((e) => ({ error: e.message }));
   await entered.promise;
   pipe.onclose?.();
+  // Assert bounded settlement WHILE checkAttestation is still blocked on gate!
+  const res = await openP;
   gate.resolve();
   await done.promise;
-  const res = await openP;
   await new Promise((r2) => setTimeout(r2, 20));
-  check('transport close during checkAttestation terminates open before ticket, sends no msg 1, and never calls pipe.close()',
+  check('transport close during checkAttestation settles open while blocked, skips ticket, sends no msg 1, and never calls pipe.close()',
     /pipe closed/.test(res.error || '') && tCalls === 0 && sent.length === 1 && closeCalls === 0 && pipe.onbytes === null && pipe.onclose === null,
     JSON.stringify({ res, tCalls, liveSent: sent.length, closeCalls }));
 }
@@ -665,31 +666,61 @@ async function makeResponderPipe() {
     JSON.stringify({ err, sent: h.sent.length, attCalls, tCalls, closeCount: h.getCloseCount() }));
 }
 
-// Async checkAttestation refusal must NOT be masked as pipe closed if transport closes concurrently!
+// Fatal framing error (frame too large) during pending ticket terminates open immediately and blocks NK msg 1!
 {
-  const entered = defer(), gate = defer();
-  let tCalls = 0;
-  const sent = [];
-  const pipe = {
-    onbytes: null, onclose: null, ready: Promise.resolve(),
-    close() { this.onclose?.(); },
-    send(b) { sent.push(b); if (sent.length === 1) queueMicrotask(() => this.onbytes?.(frame({ static: enc(staticKey), report: enc(report), binding: bindingText }))); },
-  };
+  const entered = defer(), gate = defer(), done = defer();
+  const h = makeHookPipe();
   const openP = SealedStream.open({
-    pipe, target: 'vnc',
-    verify: {
-      certs, allowedMeasurements: [measurement],
-      checkAttestation: async () => { entered.resolve(); await gate.promise; throw new Error('owner pin mismatch'); },
-    },
-    ticket: async () => { tCalls++; return 'never'; },
+    pipe: h.pipe, target: 'vnc',
+    verify: { certs, allowedMeasurements: [measurement] },
+    ticket: async () => { entered.resolve(); await gate.promise; done.resolve(); return 'late-grant'; },
   }).catch((e) => ({ error: e.message }));
   await entered.promise;
-  pipe.onclose?.();
-  gate.resolve();
+  // Deliver an oversized 4-byte length header (> 1 MiB) while ticket is pending
+  const oversized = new Uint8Array(4);
+  new DataView(oversized.buffer).setUint32(0, (1 << 20) + 1);
+  h.pipe.onbytes?.(oversized);
   const res = await openP;
-  check('async checkAttestation refusal is preserved over concurrent transport close',
-    /owner pin mismatch/.test(res.error || '') && tCalls === 0 && sent.length === 1,
-    JSON.stringify({ res, tCalls, liveSent: sent.length }));
+  gate.resolve();
+  await done.promise;
+  await new Promise((r2) => setTimeout(r2, 20));
+  check('fatal framing error during ticket settles open immediately and prevents NK message 1 after release',
+    /frame too large/.test(res.error || '') && h.sent.length === 1 && h.getCloseCount() === 1,
+    JSON.stringify({ res, liveSent: h.sent.length, closeCount: h.getCloseCount() }));
+}
+
+// Cooperative hookSignal delivery & abort reason propagation across fetchVcek, checkAttestation, and ticket!
+{
+  const ac = new AbortController();
+  const signalsSeen = { fetch: null, attest: null, ticket: null };
+  const ticketEntered = defer(), ticketGate = defer();
+  const h = makeHookPipe();
+  const openP = SealedStream.open({
+    pipe: h.pipe, target: 'vnc', signal: ac.signal,
+    verify: {
+      certs: { ark: certs.ark, ask: certs.ask }, allowedMeasurements: [measurement],
+      fetchVcek: async (_url, opts) => { signalsSeen.fetch = { sig: opts?.signal, wasAborted: opts?.signal?.aborted }; return certs.vcek; },
+      checkAttestation: async ({ signal: hs }) => { signalsSeen.attest = { sig: hs, wasAborted: hs?.aborted }; },
+    },
+    ticket: async ({ signal: hs }) => {
+      signalsSeen.ticket = { sig: hs, wasAborted: hs?.aborted };
+      ticketEntered.resolve();
+      await ticketGate.promise;
+      return 'never';
+    },
+  }).catch((e) => ({ error: e.message }));
+  await ticketEntered.promise;
+  const reason = new Error('coop-cancel-reason');
+  ac.abort(reason);
+  await openP;
+  ticketGate.resolve();
+  const allLiveOnEntry = signalsSeen.fetch?.sig instanceof AbortSignal && !signalsSeen.fetch.wasAborted
+    && signalsSeen.attest?.sig instanceof AbortSignal && !signalsSeen.attest.wasAborted
+    && signalsSeen.ticket?.sig instanceof AbortSignal && !signalsSeen.ticket.wasAborted;
+  const allAbortedWithReason = signalsSeen.ticket.sig.aborted && signalsSeen.ticket.sig.reason === reason;
+  check('cooperative hookSignal is delivered live to all three hooks and aborts with caller reason',
+    allLiveOnEntry && allAbortedWithReason,
+    JSON.stringify({ allLiveOnEntry, allAbortedWithReason, reasonMsg: signalsSeen.ticket?.sig?.reason?.message }));
 }
 
 await new Promise((r2) => setTimeout(r2, 20));
