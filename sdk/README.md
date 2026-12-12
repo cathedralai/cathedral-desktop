@@ -17,11 +17,11 @@ The `with` block deletes the room when it ends, also after an error.
 
 ## What you get
 
-- **A full desktop for each agent.** Every desktop runs in its own virtual machine on AMD SEV-SNP hardware. The memory of the machine is encrypted by the processor.
+- **A full desktop for each agent.** Every desktop is a room inside a confidential virtual machine on AMD SEV-SNP hardware. The processor encrypts the memory of that machine.
 - **One small API.** Screenshot, click, type, keys, scroll, drag, and shell commands.
 - **Adapters for computer-use models.** Claude and OpenAI computer-use calls map to desktop actions with one line.
 - **An MCP server.** Claude Code, Codex, and Cursor can use a desktop as a tool.
-- **A receipt for each step.** Each API step returns a receipt that is signed inside the room. See [Receipts](#receipts).
+- **A receipt for each step.** Each API step returns a receipt that is signed inside the confidential machine. See [Receipts](#receipts).
 - **No dependencies.** The package uses the Python standard library only. Python 3.10 or later.
 
 Please read [What is protected, and what is not](#what-is-protected-and-what-is-not) before you put private work on a desktop.
@@ -216,7 +216,7 @@ A desktop costs money while it runs. By default it stays on until you delete it.
 | Option | What it does |
 | --- | --- |
 | `max_spend_usd=0.25` | The most the whole run may cost, in US dollars. The desktop ends when it reaches this limit. |
-| `lifetime_seconds=1800` | A stop timer. The desktop ends after this time (60 seconds to one year). |
+| `lifetime_seconds=1800` | A stop timer. The desktop ends after this time (60 seconds to 24 hours). |
 | `keep_alive=False` | Asks for a fixed lifetime. Without `lifetime_seconds` the SDK asks for one hour. |
 | `keep_alive=True` | Asks Cathedral to renew the desktop until you delete it or a limit that you set is reached. |
 
@@ -228,25 +228,19 @@ Rules that save money:
 - Set `max_spend_usd` on every desktop that an agent controls.
 - `create()` waits up to `wait_timeout_s` (default 180) for the desktop. If the wait ends first, `DesktopNotReadyError` names the room id in its message, and the room can still exist. Delete it with `Desktop.connect(room_id).delete()`.
 
-Other options of `create()`: `size` (an id of the form `sealed-<CPUs>x<GiB>`; the default `sealed-4x8` has 4 CPUs and 8 GiB of memory), `labels` (your own tags), and `wait=False` (return before the desktop is ready).
+Other options of `create()`: `labels` (your own tags) and `wait=False` (return before the desktop is ready).
+
+A desktop has the size `sealed-4x8`: 4 CPUs and 8 GiB of memory. `create()` has a `size` option, but the API refuses other sizes for a desktop today.
 
 ## Network
 
-```python
-from cathedral_computer import Desktop
+A desktop starts with the public internet on (`network="internet"`). This is the only network mode that the API accepts for a desktop today.
 
-desktop = Desktop.create(network="allowlist", egress_allowlist=["api.example.com"], max_spend_usd=0.25)
-```
-
-| `network=` | What the desktop can reach |
-| --- | --- |
-| `"internet"` | The public internet. This is the default. |
-| `"allowlist"` | Only the entries in `egress_allowlist`: host names, or public IPv4 ranges of `/16` or narrower. |
-| `"deny_all"` | Nothing. |
+`Desktop.create()` also has the values `"allowlist"` and `"deny_all"` and the option `egress_allowlist`. For a desktop the API answers them with `422 template_option_unavailable` and starts nothing. `DesktopAPIError` carries that answer.
 
 ## Receipts
 
-Each step that goes through the API (a screenshot, an input batch, a shell command) returns a receipt id. The receipt records hashes of the request and of the output. It is signed by a key that is made inside the room, and the attestation report of the AMD processor commits to that key. A verifier checks the receipts against AMD's certificates, with no Cathedral key in that path.
+Each step that goes through the API (a screenshot, an input batch, a shell command) returns a receipt id. The receipt records hashes of the request and of the output. It is signed by a key that is made inside the confidential virtual machine that runs the desktop, and the attestation report of the AMD processor commits to that key. A verifier checks the receipts against AMD's certificates, with no Cathedral key in that path.
 
 ```python
 report = desktop.receipts(verify=True)
@@ -337,11 +331,12 @@ We state the limits plainly, so that you can decide what to run on a desktop.
 
 **Protected**
 
-- Each desktop runs in its own confidential virtual machine (AMD SEV-SNP). The processor encrypts the memory of the machine.
-- Each API step has a receipt that is signed inside the room. The receipts can be checked against AMD's certificates.
+- Each desktop is a room inside a confidential virtual machine (AMD SEV-SNP). The processor encrypts the memory of that machine.
+- Each API step has a receipt that is signed inside that machine. The receipts can be checked against AMD's certificates.
 
 **Not protected today**
 
+- **Desktops share a machine.** Several rooms, also rooms of other customers, can run in one confidential virtual machine. The room runtime separates them from each other, not the processor. A room has no attestation report of its own: the report is for the machine. See [Isolation and attestation](https://cathedral.computer/docs/sandboxes/isolation/).
 - **API calls are readable by Cathedral.** Screenshots, input and shell commands pass through Cathedral's API and broker without end-to-end encryption. Do not describe this SDK as hiding the screen from Cathedral.
 - **The live view is readable on its path.** On the private viewer path, Cathedral's edge and broker relay the screen without encryption. On the tunnel path, the link goes through a Cloudflare quick tunnel: Cloudflare can see the screen, and any person who has the link can control the desktop. `viewer.trust_warning` tells you which case you have.
 - **Manual actions have no receipt.** What a person clicks or types in the live view does not go through the API, so no receipt records it. The video of the live view is not signed.

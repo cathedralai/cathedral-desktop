@@ -145,12 +145,12 @@ shot.receiptId;                // receipt of this step
 
 | Call | What it does |
 | --- | --- |
-| `desktop.click(x, y)` | Left click. Options: `button`, `count`, `modifiers`. |
+| `desktop.click(x, y)` | Left click. Option: `button` (`"left"`, `"right"` or `"middle"`). |
 | `desktop.doubleClick(x, y)`, `desktop.tripleClick(x, y)` | Double and triple click. |
 | `desktop.rightClick(x, y)`, `desktop.middleClick(x, y)` | Click with another button. |
 | `desktop.move(x, y)` | Moves the pointer. |
 | `desktop.drag({ startX, startY, x, y })` | Presses at the start, moves, and releases at the end. |
-| `desktop.mouseDown(x, y)`, `desktop.mouseUp(x, y)` | Press and release as separate steps. |
+| `desktop.mouseDown({ x, y })`, `desktop.mouseUp({ x, y })` | Press and release as separate steps. These two take one options object. |
 | `desktop.scroll({ x, y, direction: "down", amount: 3 })` | Scrolls at a point. |
 | `desktop.type("text")` | Types text. |
 | `desktop.key("Return")` | Presses one key or a combination, for example `"ctrl+l"`. |
@@ -210,7 +210,7 @@ A desktop costs money while it runs. By default it stays on until you delete it.
 | Option | What it does |
 | --- | --- |
 | `maxSpendUsd: 0.25` | The most the whole run may cost, in US dollars. The desktop ends when it reaches this limit. |
-| `lifetimeSeconds: 1800` | A stop timer. The desktop ends after this time (60 seconds to one year). |
+| `lifetimeSeconds: 1800` | A stop timer. The desktop ends after this time (60 seconds to 24 hours). |
 | `keepAlive: false` | Asks for a fixed lifetime. Without `lifetimeSeconds` the SDK asks for one hour. |
 | `keepAlive: true` | Asks Cathedral to renew the desktop until you delete it or a limit that you set is reached. |
 
@@ -224,19 +224,15 @@ Rules that save money:
 
 ## Network
 
-| `network` | What the desktop can reach |
-| --- | --- |
-| `"internet"` | The public internet. This is the default. |
-| `"allowlist"` | Only the entries in `egressAllowlist`: host names, or public IPv4 ranges of `/16` or narrower. |
-| `"deny_all"` | Nothing. |
+A desktop starts with the public internet on (`network: "internet"`). This is the only network mode that the API accepts for a desktop today.
 
-```js
-const desktop = await Desktop.create({ network: "allowlist", egressAllowlist: ["api.example.com"], maxSpendUsd: 0.25 });
-```
+`Desktop.create()` also has the values `"allowlist"` and `"deny_all"` and the option `egressAllowlist`. For a desktop the API answers them with `422 template_option_unavailable` and starts nothing. `DesktopAPIError` carries that answer.
+
+A desktop has the size `sealed-4x8`: 4 CPUs and 8 GiB of memory. The API refuses other sizes for a desktop today.
 
 ## Receipts
 
-Each step that goes through the API (a screenshot, an input batch, a shell command) returns a receipt id. The receipt records hashes of the request and of the output. It is signed by a key that is made inside the room, and the attestation report of the AMD processor commits to that key. A verifier checks the receipts against AMD's certificates, with no Cathedral key in that path.
+Each step that goes through the API (a screenshot, an input batch, a shell command) returns a receipt id. The receipt records hashes of the request and of the output. It is signed by a key that is made inside the confidential virtual machine that runs the desktop, and the attestation report of the AMD processor commits to that key. A verifier checks the receipts against AMD's certificates, with no Cathedral key in that path.
 
 ```js
 const report = await desktop.receipts({ verify: true });
@@ -279,11 +275,12 @@ We state the limits plainly, so that you can decide what to run on a desktop.
 
 **Protected**
 
-- Each desktop runs in its own confidential virtual machine (AMD SEV-SNP). The processor encrypts the memory of the machine.
-- Each API step has a receipt that is signed inside the room. The receipts can be checked against AMD's certificates.
+- Each desktop is a room inside a confidential virtual machine (AMD SEV-SNP). The processor encrypts the memory of that machine.
+- Each API step has a receipt that is signed inside that machine. The receipts can be checked against AMD's certificates.
 
 **Not protected today**
 
+- **Desktops share a machine.** Several rooms, also rooms of other customers, can run in one confidential virtual machine. The room runtime separates them from each other, not the processor. A room has no attestation report of its own: the report is for the machine. See [Isolation and attestation](https://cathedral.computer/docs/sandboxes/isolation/).
 - **API calls are readable by Cathedral.** Screenshots, input and shell commands pass through Cathedral's API and broker without end-to-end encryption. Do not describe this SDK as hiding the screen from Cathedral.
 - **The live view is readable on its path.** On the private viewer path (`mode: "port_6080"`), Cathedral's edge and broker relay the screen without encryption. On the tunnel path (`mode: "cloudflare_quick_tunnel"`), Cloudflare can see the screen, and any person who has the link can control the desktop.
 - **Manual actions have no receipt.** What a person clicks or types in the live view, also during a takeover, does not go through the API, so no receipt records it. The video of the live view is not signed.
