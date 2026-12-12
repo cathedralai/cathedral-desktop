@@ -77,13 +77,27 @@ class TestServerTimingAndSecurityGate(unittest.TestCase):
         self.assertFalse(bad_iso["passed"])
         self.assertGreaterEqual(len(bad_iso["failures"]), 3)
 
-    def test_security_gate_failure_hard_blocks_promotion_even_with_force(self) -> None:
+        # Missing CapEff or unreadable /proc/net/tcp -> FAIL CLOSED
+        missing_proc = security_gate.evaluate_probe_payload({
+            "uid": 1000,
+            "mknod_rc": 1,
+            "mount_rc": 32,
+            "status": "",
+            "tcp": "",
+            "tcp6": "",
+            "env": "",
+        })
+        self.assertFalse(missing_proc["passed"])
+        self.assertTrue(any("CapEff missing" in f for f in missing_proc["failures"]))
+        self.assertTrue(any("unreadable or empty" in f for f in missing_proc["failures"]))
+
+    def test_security_gate_failure_missing_report_and_simulated_runs_all_block_promotion(self) -> None:
         run = {
             "run": 1,
             "steps_ok": True,
             "receipts_verified": True,
             "cleanup_confirmed": True,
-            "security_gate": {"passed": False, "failures": ["tcp LISTEN on non-loopback 00000000:6080"]},
+            "security_gate": {"passed": False, "simulated": False, "failures": ["tcp LISTEN on non-loopback 00000000:6080"]},
             "timings_ms": {
                 "create_ms": 500.0,
                 "step1_screenshot_ms": 50.0,
@@ -101,15 +115,49 @@ class TestServerTimingAndSecurityGate(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cand_dir = Path(tmp) / "candidates"
             cand_dir.mkdir(parents=True)
+
+            # 1. Failed security gate blocked even with --force
             (cand_dir / "pr-99.json").write_text(
-                json.dumps({"summary": summary, "comparison": {"promotable": True}}),
+                json.dumps({"mode": "live", "summary": summary, "comparison": {"promotable": True}, "runs": [run]}),
                 encoding="utf-8",
             )
-            # Even with --force on --target escape, security gate failure MUST be refused!
-            rc = desktop_promote.main([
+            rc_fail = desktop_promote.main([
                 "--bench-dir", tmp, "--pr", "99", "--target", "escape", "--digest", SAMPLE_DIGEST, "--force",
             ])
-            self.assertEqual(rc, 1)
+            self.assertEqual(rc_fail, 1)
+
+            # 2. Missing security_gate_passed (None / --no-security-gate / legacy report) blocked even with --force
+            (cand_dir / "pr-100.json").write_text(
+                json.dumps({"mode": "live", "summary": {"gate_passed": True}, "comparison": {"promotable": True}, "runs": []}),
+                encoding="utf-8",
+            )
+            rc_none = desktop_promote.main([
+                "--bench-dir", tmp, "--pr", "100", "--target", "escape", "--digest", SAMPLE_DIGEST, "--force",
+            ])
+            self.assertEqual(rc_none, 1)
+
+            # 3. Missing report file blocked even with --force
+            rc_missing = desktop_promote.main([
+                "--bench-dir", tmp, "--pr", "404", "--target", "escape", "--digest", SAMPLE_DIGEST, "--force",
+            ])
+            self.assertEqual(rc_missing, 1)
+
+            # 4. Simulated (--local-sim) report blocked even if security_gate_passed is True
+            sim_sec = security_gate.run_security_gate(None, local_sim=True)
+            self.assertTrue(sim_sec["simulated"])
+            (cand_dir / "pr-101.json").write_text(
+                json.dumps({
+                    "mode": "local_sim",
+                    "summary": {"gate_passed": True, "security_gate_passed": True},
+                    "comparison": {"promotable": True},
+                    "runs": [{"security_gate": sim_sec}],
+                }),
+                encoding="utf-8",
+            )
+            rc_sim = desktop_promote.main([
+                "--bench-dir", tmp, "--pr", "101", "--target", "escape", "--digest", SAMPLE_DIGEST, "--force",
+            ])
+            self.assertEqual(rc_sim, 1)
 
 
 if __name__ == "__main__":

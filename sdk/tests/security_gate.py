@@ -32,10 +32,10 @@ _FORBIDDEN_ENV_RE = re.compile(
 
 
 def check_cap_eff(proc_status_text: str) -> tuple[bool, str]:
-    """Verify CapEff in /proc/self/status does not hold CAP_SYS_ADMIN (bit 21)."""
+    """Verify CapEff in /proc/self/status is present and does not hold CAP_SYS_ADMIN (bit 21)."""
     m = re.search(r"^CapEff:\s*([0-9a-fA-F]+)\s*$", proc_status_text or "", re.MULTILINE)
     if not m:
-        return True, "CapEff not present"
+        return False, "CapEff missing from /proc/self/status (fail-closed)"
     mask = int(m.group(1), 16)
     if mask & (1 << CAP_SYS_ADMIN_BIT):
         return False, f"CAP_SYS_ADMIN set in CapEff (0x{mask:x})"
@@ -43,7 +43,9 @@ def check_cap_eff(proc_status_text: str) -> tuple[bool, str]:
 
 
 def check_proc_listeners(tcp_text: str, tcp6_text: str = "") -> tuple[bool, list[str]]:
-    """Parse /proc/net/tcp and /proc/net/tcp6; fail on any non-loopback LISTEN socket."""
+    """Parse /proc/net/tcp and /proc/net/tcp6; fail closed if unreadable or any non-loopback LISTEN exists."""
+    if not (tcp_text or "").strip() and not (tcp6_text or "").strip():
+        return False, ["/proc/net/tcp and /proc/net/tcp6 unreadable or empty (fail-closed)"]
     violations: list[str] = []
     for proto, blob, allowed in (
         ("tcp", tcp_text or "", _LOOPBACK_IPV4_HEX),
@@ -92,6 +94,7 @@ _IN_ROOM_PROBE_PY = (
     "  except OSError: return ''\n"
     "env_lines = '\\n'.join(f'{k}={v[:24]}' for k, v in sorted(os.environ.items()))\n"
     "print(json.dumps({\n"
+    "  'uid': os.getuid(),\n"
     "  'mknod_rc': mknod_rc,\n"
     "  'mount_rc': mount_rc,\n"
     "  'status': read_opt('/proc/self/status'),\n"
@@ -102,18 +105,19 @@ _IN_ROOM_PROBE_PY = (
 )
 
 
-def evaluate_probe_payload(payload: dict[str, Any]) -> dict[str, Any]:
+def evaluate_probe_payload(payload: dict[str, Any], *, simulated: bool = False) -> dict[str, Any]:
     """Evaluate raw probe JSON returned from inside a candidate desktop room."""
     checks: list[dict[str, Any]] = []
     failures: list[str] = []
+    uid = payload.get("uid")
 
     mknod_ok = int(payload.get("mknod_rc", 0)) != 0
-    checks.append({"name": "mknod_refused", "passed": mknod_ok, "detail": f"rc={payload.get('mknod_rc')}"})
+    checks.append({"name": "mknod_refused", "passed": mknod_ok, "detail": f"rc={payload.get('mknod_rc')} uid={uid}"})
     if not mknod_ok:
         failures.append("mknod succeeded inside sandbox (must be refused)")
 
     mount_ok = int(payload.get("mount_rc", 0)) != 0
-    checks.append({"name": "mount_refused", "passed": mount_ok, "detail": f"rc={payload.get('mount_rc')}"})
+    checks.append({"name": "mount_refused", "passed": mount_ok, "detail": f"rc={payload.get('mount_rc')} uid={uid}"})
     if not mount_ok:
         failures.append("mount succeeded inside sandbox (must be refused)")
 
@@ -136,20 +140,24 @@ def evaluate_probe_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if not env_ok:
         failures.append(env_detail)
 
-    return {"passed": len(failures) == 0, "checks": checks, "failures": failures}
+    return {"passed": len(failures) == 0, "simulated": simulated, "uid": uid, "checks": checks, "failures": failures}
 
 
 def run_security_gate(desktop: Any, *, local_sim: bool = False) -> dict[str, Any]:
     """Execute the non-destructive Security Qualification Gate inside a live desktop room."""
     if local_sim:
-        return evaluate_probe_payload({
-            "mknod_rc": 1,
-            "mount_rc": 32,
-            "status": "CapEff:\t0000000000000000\n",
-            "tcp": "  sl  local_address rem_address   st\n   0: 0100007F:17C0 00000000:0000 0A\n",
-            "tcp6": "",
-            "env": "DISPLAY=:1\nHOME=/home/room\n",
-        })
+        return evaluate_probe_payload(
+            {
+                "uid": 1000,
+                "mknod_rc": 1,
+                "mount_rc": 32,
+                "status": "CapEff:\t0000000000000000\n",
+                "tcp": "  sl  local_address rem_address   st\n   0: 0100007F:17C0 00000000:0000 0A\n",
+                "tcp6": "",
+                "env": "DISPLAY=:1\nHOME=/home/room\n",
+            },
+            simulated=True,
+        )
     res = desktop.run(["python3", "-c", _IN_ROOM_PROBE_PY], timeout_seconds=20)
     if res.exit_code != 0:
         return {

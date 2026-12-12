@@ -62,9 +62,16 @@ def validate_digest_ref(ref: str) -> str:
 
 
 def verify_candidate_report(report_path: Path, *, allow_force: bool = False) -> dict[str, Any]:
+    """Verify candidate benchmark & hard security qualification report before promotion.
+
+    Hard, unbypassable gates (never skipped even with ``--force``):
+    - Candidate report JSON must exist.
+    - Report must come from a live run (not ``mode == "local_sim"`` and no simulated security gate).
+    - ``summary.security_gate_passed`` must be strictly ``True`` (missing/None/False are all refused).
+    - ``summary.gate_passed`` must be strictly ``True``.
+    ``--force`` (on ``--target escape`` only) may only override the score-improvement threshold.
+    """
     if not report_path.exists():
-        if allow_force:
-            return {"forced": True, "promotable": True, "gate_passed": False}
         raise FileNotFoundError(
             f"Candidate benchmark report not found at {report_path}. "
             "Run `python3 scripts/desktop_bench.py compare --pr <N> --image <digest>` first."
@@ -72,15 +79,29 @@ def verify_candidate_report(report_path: Path, *, allow_force: bool = False) -> 
     data = json.loads(report_path.read_text(encoding="utf-8"))
     summary = data.get("summary") or {}
     comp = data.get("comparison") or {}
-    gate_ok = bool(summary.get("gate_passed", False))
+    runs = data.get("runs") or []
+
+    if data.get("mode") == "local_sim" or any(
+        isinstance(r.get("security_gate"), dict) and r["security_gate"].get("simulated") is True
+        for r in runs
+    ):
+        raise RuntimeError(
+            "Refusing promotion: simulated (--local-sim) benchmark reports cannot qualify a live image."
+        )
+
     sec_ok = summary.get("security_gate_passed")
-    promotable = bool(comp.get("promotable", False))
-    if sec_ok is False:
-        failures = "; ".join(summary.get("gate_failures") or ["security qualification gate failed"])
-        raise RuntimeError(f"Refusing promotion: HARD SECURITY GATE FAILED ({failures}). Cannot be bypassed.")
-    if not gate_ok and not allow_force:
+    if sec_ok is not True:
+        failures = "; ".join(summary.get("gate_failures") or ["security qualification gate missing or failed"])
+        raise RuntimeError(
+            f"Refusing promotion: HARD SECURITY GATE REQUIRED ({failures}). Cannot be bypassed."
+        )
+
+    gate_ok = bool(summary.get("gate_passed", False))
+    if not gate_ok:
         failures = "; ".join(summary.get("gate_failures") or ["unknown gate failure"])
         raise RuntimeError(f"Refusing promotion: safety gate FAILED ({failures}).")
+
+    promotable = bool(comp.get("promotable", False))
     if not promotable and not allow_force:
         delta = comp.get("score_delta_pct")
         raise RuntimeError(
