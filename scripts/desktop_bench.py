@@ -25,6 +25,7 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LIVE_BENCH = REPO_ROOT / "sdk" / "tests" / "live_bench.py"
+DESKTOP_TASKS = REPO_ROOT / "sdk" / "tests" / "desktop_tasks.py"
 DEFAULT_BENCH_DIR = REPO_ROOT / "evidence" / "benchmarks"
 DIGEST_IMAGE_RE = re.compile(r"^[a-z0-9._/-]+@sha256:[0-9a-f]{64}$")
 
@@ -182,6 +183,25 @@ def cmd_compare(args: argparse.Namespace) -> int:
     return rc
 
 
+def cmd_tasks(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out) if args.out else (Path(args.bench_dir) / "trajectories" / (args.label or "latest"))
+    cli = [
+        sys.executable,
+        str(DESKTOP_TASKS),
+        "--out", str(out_dir),
+        "--size", args.size,
+        "--transport", args.transport,
+        "--max-spend-usd", str(args.max_spend_usd),
+        "--label", args.label,
+    ]
+    if args.image:
+        cli.extend(["--image", validate_candidate_image(args.image)])
+    if args.local_sim:
+        cli.append("--local-sim")
+    proc = subprocess.run(cli, check=False)
+    return int(proc.returncode)
+
+
 def cmd_history(args: argparse.Namespace) -> int:
     history_path = Path(args.bench_dir) / "history.json"
     entries = json.loads(history_path.read_text(encoding="utf-8")) if history_path.exists() else []
@@ -217,6 +237,16 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp.add_argument("--min-improvement-pct", type=float, default=0.0)
     p_cmp.add_argument("--local-sim", action="store_true")
     p_cmp.set_defaults(func=cmd_compare)
+
+    p_tasks = sub.add_parser("tasks", help="Run 5-task desktop benchmark and emit a verified trajectory bundle")
+    p_tasks.add_argument("--out", default=None, help="Output directory for trajectory.jsonl, frames/, manifest.json, DATASET_CARD.md")
+    p_tasks.add_argument("--image", default=None, help="Optional candidate OCI digest (<repo>@sha256:...)")
+    p_tasks.add_argument("--label", default="desktop-tasks")
+    p_tasks.add_argument("--size", default="sealed-4x8")
+    p_tasks.add_argument("--transport", choices=("auto", "native", "exec"), default="auto")
+    p_tasks.add_argument("--max-spend-usd", type=float, default=0.15)
+    p_tasks.add_argument("--local-sim", action="store_true")
+    p_tasks.set_defaults(func=cmd_tasks)
 
     p_hist = sub.add_parser("history", help="Print the performance timeline")
     p_hist.set_defaults(func=cmd_history)

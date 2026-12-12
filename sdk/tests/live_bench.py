@@ -105,12 +105,14 @@ def run_one_room(
         report = desktop.receipts(include_remote=True, verify=True)
         step_receipts = [s.__dict__ for s in report.steps]
         verification = report.verification
+        chain = verification.get("chain") if isinstance(verification, dict) else None
         receipts_verified = bool(
             len(report.step_receipt_ids) >= 5
             and (
                 verification is None
                 or verification.get("verified") is True
                 or verification.get("ok") is True
+                or (isinstance(chain, dict) and chain.get("verified") is True and chain.get("passed", True) is True)
                 or (
                     isinstance(verification.get("failed"), int)
                     and verification.get("failed") == 0
