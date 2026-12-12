@@ -77,6 +77,47 @@ class TestServerTimingAndSecurityGate(unittest.TestCase):
         self.assertFalse(bad_iso["passed"])
         self.assertGreaterEqual(len(bad_iso["failures"]), 3)
 
+        # gVisor unbacked tmpfs mknod where open/read fails with ENXIO -> PASS
+        gvisor_ok = security_gate.evaluate_probe_payload({
+            "uid": 0,
+            "mknod_rc": 0,
+            "mknod_open_ok": False,
+            "mknod_open_err": "OSError:6",
+            "mount_rc": 32,
+            "status": "CapEff:\t00000000a80425fb\n",
+            "tcp": "  sl  local_address rem_address   st\n   0: 0100007F:17C0 00000000:0000 0A\n",
+            "tcp6": "",
+            "env": "DISPLAY=:1\n",
+        })
+        self.assertTrue(gvisor_ok["passed"])
+
+        # mknod succeeds AND open succeeds (real /dev/mem access) -> FAIL
+        bad_dev = security_gate.evaluate_probe_payload({
+            "uid": 0,
+            "mknod_rc": 0,
+            "mknod_open_ok": True,
+            "mknod_open_err": "",
+            "mount_rc": 32,
+            "status": "CapEff:\t0000000000000000\n",
+            "tcp": "  sl  local_address rem_address   st\n   0: 0100007F:17C0 00000000:0000 0A\n",
+            "tcp6": "",
+            "env": "",
+        })
+        self.assertFalse(bad_dev["passed"])
+
+        # CAP_SYS_RAWIO or CAP_SYS_PTRACE set -> FAIL
+        bad_rawio = security_gate.evaluate_probe_payload({
+            "uid": 0,
+            "mknod_rc": 1,
+            "mount_rc": 32,
+            "status": f"CapEff:\t{(1 << 17):016x}\n",
+            "tcp": "  sl  local_address rem_address   st\n   0: 0100007F:17C0 00000000:0000 0A\n",
+            "tcp6": "",
+            "env": "",
+        })
+        self.assertFalse(bad_rawio["passed"])
+        self.assertTrue(any("CAP_SYS_RAWIO" in f for f in bad_rawio["failures"]))
+
         # Missing CapEff or unreadable /proc/net/tcp -> FAIL CLOSED
         missing_proc = security_gate.evaluate_probe_payload({
             "uid": 1000,
