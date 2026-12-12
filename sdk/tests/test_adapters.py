@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import dataclasses
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -174,6 +175,171 @@ def test_anthropic_handle_turn_never_raises_on_bad_action_or_timeout():
     assert [r["tool_use_id"] for r in results2] == ["t1", "t2"]
     assert all(r.get("is_error") is True for r in results2)
     assert "uncertain" in results2[0]["content"][0]["text"].lower()
+
+def _member(tu_id: str, name: str, **inp: Any) -> dict[str, Any]:
+    return {"type": "tool_use", "id": tu_id, "name": name, "toolset_name": "computer", "input": inp}
+
+
+def test_toolset_is_the_default_and_its_definition_has_only_type_and_configs():
+    adapter = AnthropicComputerAdapter(FakeDesktop())
+    assert adapter.tool_version == "computer_toolset_20260801"
+    assert adapter.tool_definition() == {
+        "type": "computer_toolset_20260801",
+        "configs": {"zoom": {"enabled": False}},
+    }
+    assert set(adapter.tool_definition()) == {"type", "configs"}
+
+
+def test_member_block_runs_and_result_echoes_toolset_name():
+    desk = FakeDesktop()
+    adapter = AnthropicComputerAdapter(desk)
+    res = adapter.handle(_member("tu1", "left_click", coordinate=[512, 742]))
+    assert res["tool_use_id"] == "tu1"
+    assert res["toolset_name"] == "computer"
+    assert "is_error" not in res
+    assert desk.calls[-1][1]["actions"] == [{"type": "click", "button": "left", "count": 1, "x": 512, "y": 742}]
+
+    # SDK objects work too.
+    obj = SimpleNamespace(id="tu2", name="screenshot", toolset_name="computer", input={})
+    out = adapter.handle(obj)
+    assert out["toolset_name"] == "computer"
+    assert out["content"][0]["type"] == "image"
+
+
+def test_click_modifiers_split_on_plus():
+    desk = FakeDesktop()
+    AnthropicComputerAdapter(desk).handle(_member("m1", "left_click", coordinate=[1, 2], text="ctrl+shift"))
+    assert desk.calls[-1][1]["actions"][0]["modifiers"] == ["ctrl", "shift"]
+
+
+def test_three_call_turn_returns_three_results_in_order_with_toolset_name():
+    desk = FakeDesktop()
+    adapter = AnthropicComputerAdapter(desk)
+    results = adapter.handle_turn(
+        [
+            _member("a", "left_click", coordinate=[10, 10]),
+            _member("b", "type", text="hi"),
+            _member("c", "screenshot"),
+        ]
+    )
+    assert [r["tool_use_id"] for r in results] == ["a", "b", "c"]
+    assert all(r["toolset_name"] == "computer" for r in results)
+    assert not any(r.get("is_error") for r in results)
+    assert results[2]["content"][0]["type"] == "image"
+    assert len([c for c in desk.calls if c[0] == "batch"]) == 1
+
+
+def test_failure_marks_every_later_call_not_executed():
+    class FailsSecondBatch(FakeDesktop):
+        def batch(self, actions: list[dict[str, Any]], **kwargs: Any) -> ActionResult:
+            if len([c for c in self.calls if c[0] == "batch"]) >= 1:
+                self.calls.append(("batch", {"actions": actions, **kwargs}))
+                raise DesktopAPIError(500, "boom", "desktop exploded")
+            return super().batch(actions, **kwargs)
+
+    adapter = AnthropicComputerAdapter(FailsSecondBatch())
+    results = adapter.handle_turn(
+        [
+            _member("a", "left_click", coordinate=[10, 10]),
+            _member("b", "cursor_position"),
+            _member("c", "type", text="hi"),
+        ]
+    )
+    assert [r["tool_use_id"] for r in results] == ["a", "b", "c"]
+    assert all(r["toolset_name"] == "computer" for r in results)
+    assert "is_error" not in results[0]
+    assert results[1]["is_error"] is True
+    assert results[2]["is_error"] is True
+    assert results[2]["content"][0]["text"] == "Not executed: an earlier computer action in this turn failed."
+
+
+def test_invalid_call_sends_nothing_and_still_answers_every_call():
+    desk = FakeDesktop()
+    results = AnthropicComputerAdapter(desk).handle_turn(
+        [_member("a", "left_click", coordinate=[1, 1]), _member("b", "zoom", region=[0, 0, 5, 5]), _member("c", "type", text="x")]
+    )
+    assert desk.calls == []
+    assert [r["tool_use_id"] for r in results] == ["a", "b", "c"]
+    assert all(r["is_error"] and r["toolset_name"] == "computer" for r in results)
+    assert "zoom is turned off" in results[1]["content"][0]["text"]
+    assert results[2]["content"][0]["text"].startswith("Not executed")
+
+
+def test_zoom_and_unknown_member_give_error_results_not_exceptions():
+    adapter = AnthropicComputerAdapter(FakeDesktop())
+    zoom = adapter.handle(_member("z", "zoom", region=[0, 0, 10, 10]))
+    assert zoom["is_error"] is True and zoom["toolset_name"] == "computer"
+    assert "zoom" in zoom["content"][0]["text"]
+    odd = adapter.handle(_member("u", "teleport"))
+    assert odd["is_error"] is True
+    assert "teleport" in odd["content"][0]["text"]
+
+
+def test_key_repeat_sends_the_key_that_many_times_and_rejects_bad_values():
+    desk = FakeDesktop()
+    adapter = AnthropicComputerAdapter(desk)
+    res = adapter.handle(_member("k", "key", text="Down", repeat=3))
+    assert "is_error" not in res
+    assert desk.calls[-1][1]["actions"] == [{"type": "key", "key": "Down"}] * 3
+
+    desk.calls.clear()
+    for bad in (0, 101, "three", 2.5):
+        out = adapter.handle(_member("k2", "key", text="Down", repeat=bad))
+        assert out["is_error"] is True and out["toolset_name"] == "computer"
+        assert "repeat" in out["content"][0]["text"]
+    assert desk.calls == []
+
+    # 100 repeats exceed one desktop batch (64), so they go in two calls.
+    adapter.handle(_member("k3", "key", text="Tab", repeat=100))
+    batches = [c[1] for c in desk.calls if c[0] == "batch"]
+    assert [len(b["actions"]) for b in batches] == [64, 36]
+    assert [b["include_screenshot"] for b in batches] == [False, True]
+
+
+def test_cursor_position_answers_in_screenshot_pixels_at_scale_80():
+    class CursorDesktop(FakeDesktop):
+        def batch(self, actions: list[dict[str, Any]], **kwargs: Any) -> ActionResult:
+            res = super().batch(actions, **kwargs)
+            # The backend reports desktop pixels (1280 x 800 here), not screenshot pixels.
+            return dataclasses.replace(res, cursor=(500, 300))
+
+    desk = CursorDesktop()
+    adapter = AnthropicComputerAdapter(desk, scale=80)
+    assert adapter.display_size == (1024, 640)
+    res = adapter.handle(_member("p", "cursor_position"))
+    assert res["content"][0]["text"] == "X=400, Y=240"
+    assert res["toolset_name"] == "computer"
+
+
+def test_cut_wait_and_hold_say_what_was_really_done():
+    desk = FakeDesktop()
+    adapter = AnthropicComputerAdapter(desk)
+    res = adapter.handle(_member("w", "wait", duration=60), include_screenshot=False)
+    assert desk.calls[-1][1]["actions"] == [{"type": "wait", "duration_ms": 10000}]
+    assert res["content"][0]["text"] == "Waited 10 s (the limit for one call); 60 s was asked."
+
+    held = adapter.handle(_member("h", "hold_key", text="shift", duration=20), include_screenshot=False)
+    assert desk.calls[-1][1]["actions"][0]["duration_ms"] == 5000
+    assert held["content"][0]["text"] == "Held shift for 5 s (the limit for one call); 20 s was asked."
+
+    full = adapter.handle(_member("w2", "wait", duration=2), include_screenshot=False)
+    assert full["content"][0]["text"] == "OK"
+
+
+def test_old_versions_keep_their_shape_and_results_have_no_toolset_name():
+    desk = FakeDesktop()
+    for version in ("computer_20250124", "computer_20251124"):
+        adapter = AnthropicComputerAdapter(desk, tool_version=version)
+        assert adapter.tool_definition()["name"] == "computer"
+        tu = {"type": "tool_use", "id": "old1", "name": "computer", "input": {"action": "left_click", "coordinate": [5, 6]}}
+        res = adapter.handle(tu)
+        assert "toolset_name" not in res and "is_error" not in res
+        turn = adapter.handle_turn([tu, {**tu, "id": "old2", "input": {"action": "screenshot"}}])
+        assert [r["tool_use_id"] for r in turn] == ["old1", "old2"]
+        assert all("toolset_name" not in r for r in turn)
+        bad = adapter.handle({**tu, "input": {"action": "bogus"}})
+        assert bad["is_error"] is True and "toolset_name" not in bad
+
 
 def test_examples_are_valid_python_and_concise():
     examples_dir = Path(__file__).resolve().parents[1] / "examples"

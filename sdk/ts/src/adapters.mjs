@@ -12,6 +12,16 @@ const ANTHROPIC_CLICK_ACTIONS = {
   triple_click: { type: "triple_click", button: "left" },
 };
 
+// The desktop batch call takes 1 to 64 actions (see Desktop.batch in desktop.mjs).
+const MAX_BATCH_ACTIONS = 64;
+// Longest hold_key and wait one call may do. A longer ask is cut and the result text says so.
+const MAX_HOLD_MS = 5000;
+const MAX_WAIT_MS = 10000;
+const MIN_DURATION_MS = 10;
+const MAX_KEY_REPEAT = 100;
+const SCROLL_DIRECTIONS = ["up", "down", "left", "right"];
+const NOT_EXECUTED = "Not executed: an earlier computer action in this turn failed.";
+
 /**
  * @param {import("./models.mjs").Screenshot} shot
  */
@@ -27,6 +37,38 @@ function anthropicImageBlock(shot) {
 }
 
 /**
+ * @param {string} text
+ */
+function textBlock(text) {
+  return { type: "text", text };
+}
+
+/**
+ * Build one tool_result. It echoes toolset_name only when the tool_use block had one.
+ * @param {string} id
+ * @param {string | null} toolset
+ * @param {any[]} content
+ * @param {boolean} [isError]
+ */
+function makeResult(id, toolset, content, isError = false) {
+  /** @type {Record<string, any>} */
+  const out = { type: "tool_result", tool_use_id: id };
+  if (toolset !== null) out.toolset_name = toolset;
+  if (isError) out.is_error = true;
+  out.content = content;
+  return out;
+}
+
+/**
+ * @param {string} id
+ * @param {string | null} toolset
+ * @param {string} text
+ */
+function errorResult(id, toolset, text) {
+  return makeResult(id, toolset, [textBlock(text)], true);
+}
+
+/**
  * @param {any} coord
  * @returns {[number, number] | null}
  */
@@ -35,6 +77,61 @@ function parseCoordPair(coord) {
     return [Number(coord[0]), Number(coord[1])];
   }
   return null;
+}
+
+/**
+ * @param {any} value
+ * @param {string} label
+ * @param {boolean} required
+ * @returns {[number, number] | null}
+ */
+function readPair(value, label, required) {
+  if (value === undefined || value === null) {
+    if (required) throw new Error(`${label} requires [x, y].`);
+    return null;
+  }
+  const pt = parseCoordPair(value);
+  if (!pt || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) {
+    throw new Error(`${label} must be [x, y], got ${JSON.stringify(value)}.`);
+  }
+  return pt;
+}
+
+/**
+ * Modifier keys from the `text` field, such as "ctrl+shift".
+ * @param {Record<string, any>} inp
+ * @returns {string[]}
+ */
+function modifiersOf(inp) {
+  if (typeof inp.text !== "string") return [];
+  return inp.text.split("+").map((p) => p.trim()).filter(Boolean);
+}
+
+/**
+ * @param {number} seconds
+ */
+function fmtSeconds(seconds) {
+  return String(Number.isInteger(seconds) ? seconds : Number(seconds.toFixed(3)));
+}
+
+/**
+ * Duration of a wait or hold_key: ms to run, seconds asked, and whether it was cut.
+ * @param {Record<string, any>} inp
+ * @param {number} defaultSeconds
+ * @param {number} limitMs
+ * @returns {{ ms: number, askedSeconds: number, cut: boolean }}
+ */
+function readDuration(inp, defaultSeconds, limitMs) {
+  const raw = inp.duration ?? defaultSeconds;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
+    throw new Error(`duration must be a number of seconds, got ${JSON.stringify(raw)}.`);
+  }
+  const askedMs = Math.round(raw * 1000);
+  return {
+    ms: Math.max(MIN_DURATION_MS, Math.min(askedMs, limitMs)),
+    askedSeconds: raw,
+    cut: askedMs > limitMs,
+  };
 }
 
 /**
@@ -50,6 +147,23 @@ function formatAdapterError(err) {
 
 export class AnthropicComputerAdapter {
   /**
+   * Drop-in adapter for Anthropic's computer tool.
+   *
+   * The default `toolVersion` is `computer_toolset_20260801`, the only shape current
+   * Claude models accept. It needs no beta header. Claude then calls one member per
+   * `tool_use` block (`left_click`, `type`, `key`, ...) and the block carries
+   * `toolset_name: "computer"`. Every `tool_result` this adapter returns for such a
+   * block echoes the same `toolset_name`, because Anthropic rejects a result without it.
+   * The tool definition turns `zoom` off, because this adapter does not implement it.
+   *
+   * `computer_20250124` and `computer_20251124` stay selectable for older models. They
+   * use a `name: "computer"` entry with the display size, the action in `input.action`,
+   * and a beta header. Their results carry no `toolset_name`.
+   *
+   * `displayWidth` and `displayHeight` are the size of the screenshots Claude sees, and
+   * the pixel space of every coordinate it sends and of `cursor_position`. With
+   * `screenshotScale` below 100, set them to the scaled size (desktop size times scale).
+   *
    * @param {import("./desktop.mjs").Desktop} desktop
    * @param {{
    *   toolVersion?: "computer_20250124" | "computer_20251124" | "computer_toolset_20260801" | string,
@@ -63,7 +177,7 @@ export class AnthropicComputerAdapter {
    */
   constructor(desktop, options = {}) {
     this.desktop = desktop;
-    this.toolVersion = options.toolVersion ?? "computer_20250124";
+    this.toolVersion = options.toolVersion ?? "computer_toolset_20260801";
     this.displayWidth = options.displayWidth ?? 1280;
     this.displayHeight = options.displayHeight ?? 800;
     this.screenshotFormat = options.screenshotFormat ?? "jpeg";
@@ -79,7 +193,16 @@ export class AnthropicComputerAdapter {
     return [this.displayWidth, this.displayHeight];
   }
 
+  /**
+   * The Anthropic `tools` entry for this desktop.
+   *
+   * For the toolset this is only `type` and `configs`. The entry rejects a name or
+   * display fields. `zoom` is disabled because this adapter does not implement it.
+   */
   toolDefinition() {
+    if (this.toolVersion === "computer_toolset_20260801") {
+      return { type: "computer_toolset_20260801", configs: { zoom: { enabled: false } } };
+    }
     return {
       type: this.toolVersion,
       name: "computer",
@@ -100,31 +223,33 @@ export class AnthropicComputerAdapter {
     }
     if (actionName in ANTHROPIC_CLICK_ACTIONS) {
       const base = ANTHROPIC_CLICK_ACTIONS[/** @type {keyof typeof ANTHROPIC_CLICK_ACTIONS} */ (actionName)];
-      const pt = parseCoordPair(inp.coordinate);
+      const pt = readPair(inp.coordinate, "coordinate", false);
       /** @type {any} */
       const out = { type: base.type, button: base.button };
       if (pt) {
         out.x = pt[0];
         out.y = pt[1];
       }
+      const mods = modifiersOf(inp);
+      if (mods.length) out.modifiers = mods;
       return out;
     }
     if (actionName === "mouse_move") {
-      const pt = parseCoordPair(inp.coordinate);
+      const pt = readPair(inp.coordinate, "mouse_move coordinate", true);
       if (!pt) throw new Error("mouse_move requires coordinate [x, y].");
       return { type: "move", x: pt[0], y: pt[1] };
     }
     if (actionName === "left_mouse_down") {
-      const pt = parseCoordPair(inp.coordinate);
+      const pt = readPair(inp.coordinate, "coordinate", false);
       return pt ? { type: "mouse_down", button: "left", x: pt[0], y: pt[1] } : { type: "mouse_down", button: "left" };
     }
     if (actionName === "left_mouse_up") {
-      const pt = parseCoordPair(inp.coordinate);
+      const pt = readPair(inp.coordinate, "coordinate", false);
       return pt ? { type: "mouse_up", button: "left", x: pt[0], y: pt[1] } : { type: "mouse_up", button: "left" };
     }
     if (actionName === "left_click_drag") {
-      const start = parseCoordPair(inp.start_coordinate) ?? this._lastCursor;
-      const end = parseCoordPair(inp.coordinate);
+      const start = readPair(inp.start_coordinate, "left_click_drag start_coordinate", false) ?? this._lastCursor;
+      const end = readPair(inp.coordinate, "left_click_drag coordinate", true);
       if (!end) throw new Error("left_click_drag requires coordinate [x, y].");
       return {
         type: "drag",
@@ -136,11 +261,15 @@ export class AnthropicComputerAdapter {
       };
     }
     if (actionName === "scroll") {
-      const pt = parseCoordPair(inp.coordinate);
+      const pt = readPair(inp.coordinate, "coordinate", false);
+      const direction = String(inp.scroll_direction ?? "down");
+      if (!SCROLL_DIRECTIONS.includes(direction)) {
+        throw new Error(`scroll_direction must be one of up, down, left, right, got ${JSON.stringify(direction)}.`);
+      }
       /** @type {any} */
       const out = {
         type: "scroll",
-        direction: inp.scroll_direction ?? "down",
+        direction,
         amount: Number(inp.scroll_amount ?? 3),
       };
       if (pt) {
@@ -150,271 +279,262 @@ export class AnthropicComputerAdapter {
       return out;
     }
     if (actionName === "type") {
-      return { type: "type", text: String(inp.text ?? ""), delay_ms: Number(inp.delay_ms ?? 12) };
+      if (inp.text === undefined || inp.text === null) throw new Error("type requires text.");
+      return { type: "type", text: String(inp.text), delay_ms: Number(inp.delay_ms ?? 12) };
     }
     if (actionName === "key") {
-      return { type: "key", key: String(inp.text ?? inp.key ?? "") };
+      const key = String(inp.text ?? inp.key ?? "");
+      if (!key) throw new Error("key requires text.");
+      return { type: "key", key };
     }
     if (actionName === "hold_key") {
-      return {
-        type: "hold_key",
-        key: String(inp.text ?? inp.key ?? ""),
-        duration_ms: Math.round(Number(inp.duration ?? 0.5) * 1000),
-      };
+      const key = String(inp.text ?? inp.key ?? "");
+      if (!key) throw new Error("hold_key requires text.");
+      return { type: "hold_key", key, duration_ms: readDuration(inp, 0.5, MAX_HOLD_MS).ms };
     }
     if (actionName === "wait") {
-      return {
-        type: "wait",
-        duration_ms: Math.round(Number(inp.duration ?? 1) * 1000),
-      };
+      return { type: "wait", duration_ms: readDuration(inp, 1, MAX_WAIT_MS).ms };
+    }
+    if (actionName === "zoom") {
+      throw new Error("zoom is turned off for this tool. Take a screenshot instead.");
     }
     throw new Error(`Unsupported Anthropic computer action: ${actionName}`);
   }
 
   /**
-   * Handle a single Anthropic computer tool_use block.
-   * @param {{ id: string, input?: Record<string, any> }} toolUse
-   * @param {{ includeScreenshot?: boolean }} [options]
+   * Validate one call and turn it into desktop actions. Throws when it is invalid.
+   * @param {string} name
+   * @param {Record<string, any>} inp
+   * @returns {{ kind: "screenshot" | "cursor" | "actions", actions: any[], note: string | null }}
    */
-  async handle(toolUse, options = {}) {
-    const toolUseId = String(toolUse.id);
+  _plan(name, inp) {
+    if (name === "screenshot") return { kind: "screenshot", actions: [], note: null };
+    if (name === "cursor_position") return { kind: "cursor", actions: [], note: null };
+    if (name === "key") {
+      const raw = inp.repeat ?? 1;
+      if (typeof raw !== "number" || !Number.isInteger(raw)) {
+        throw new Error(`key repeat must be a whole number from 1 to ${MAX_KEY_REPEAT}, got ${JSON.stringify(raw)}.`);
+      }
+      if (raw < 1 || raw > MAX_KEY_REPEAT) {
+        throw new Error(`key repeat must be from 1 to ${MAX_KEY_REPEAT}, got ${raw}.`);
+      }
+      const act = this._toDesktopAction(name, inp);
+      return { kind: "actions", actions: Array.from({ length: raw }, () => ({ ...act })), note: null };
+    }
+    const act = /** @type {any} */ (this._toDesktopAction(name, inp));
+    if (!act) throw new Error(`Unsupported Anthropic computer action: ${name}`);
+    let note = null;
+    if (name === "hold_key" || name === "wait") {
+      const d = name === "hold_key" ? readDuration(inp, 0.5, MAX_HOLD_MS) : readDuration(inp, 1, MAX_WAIT_MS);
+      if (d.cut) {
+        const done = fmtSeconds(act.duration_ms / 1000);
+        const verb = name === "hold_key" ? `Held ${act.key} for` : "Waited";
+        note = `${verb} ${done} s (the limit for one call); ${fmtSeconds(d.askedSeconds)} s was asked.`;
+      }
+    } else if ((name === "scroll" || name === "left_click_drag") && modifiersOf(inp).length) {
+      note = `Modifier keys are not supported for ${name}. They were ignored.`;
+    }
+    return { kind: "actions", actions: [act], note };
+  }
+
+  /**
+   * @param {{ id: string, name?: string, toolset_name?: string, input?: Record<string, any> }} toolUse
+   * @returns {{ id: string, toolset: string | null, name: string, inp: Record<string, any> }}
+   */
+  _call(toolUse) {
     const inp = toolUse.input ?? {};
-    const actionName = String(inp.action ?? "");
-    const includeScreenshot = options.includeScreenshot !== false;
+    const rawName = toolUse.name === undefined || toolUse.name === null ? "" : String(toolUse.name);
+    const name = rawName && rawName !== "computer" ? rawName : String(inp.action ?? "");
+    const toolset = typeof toolUse.toolset_name === "string" && toolUse.toolset_name ? toolUse.toolset_name : null;
+    return { id: String(toolUse.id), toolset, name, inp };
+  }
 
-    try {
-      if (actionName === "screenshot") {
-        const shot = await this.desktop.screenshot({
-          format: this.screenshotFormat,
-          quality: this.screenshotQuality,
-          scale: this.screenshotScale,
-        });
-        return {
-          type: "tool_result",
-          tool_use_id: toolUseId,
-          content: [anthropicImageBlock(shot)],
-        };
-      }
-
-      if (actionName === "cursor_position") {
-        return {
-          type: "tool_result",
-          tool_use_id: toolUseId,
-          content: [{ type: "text", text: `X=${this._lastCursor[0]},Y=${this._lastCursor[1]}` }],
-        };
-      }
-
-      const act = this._toDesktopAction(actionName, inp);
-      if (!act) {
-        throw new Error(`Unsupported Anthropic computer action: ${actionName}`);
-      }
-      const res = await this.desktop.batch([act], {
+  /**
+   * Send actions in batches of at most 64. Only the last batch asks for a screenshot.
+   * @param {any[]} actions
+   * @param {boolean} includeScreenshot
+   */
+  async _send(actions, includeScreenshot) {
+    let res;
+    for (let start = 0; start < actions.length; start += MAX_BATCH_ACTIONS) {
+      const last = start + MAX_BATCH_ACTIONS >= actions.length;
+      res = await this.desktop.batch(actions.slice(start, start + MAX_BATCH_ACTIONS), {
         coordinateSpace: this.displaySize,
-        includeScreenshot,
+        includeScreenshot: includeScreenshot && last,
         screenshotFormat: this.screenshotFormat,
         screenshotQuality: this.screenshotQuality,
         screenshotScale: this.screenshotScale,
         settleMs: this.settleMs,
       });
-      if (res.cursor) this._lastCursor = res.cursor;
-      const content = res.screenshot
-        ? [anthropicImageBlock(res.screenshot)]
-        : [{ type: "text", text: `ok (${res.actionsExecuted} action executed)` }];
-      return {
-        type: "tool_result",
-        tool_use_id: toolUseId,
-        content,
-      };
+      this._rememberCursor(res);
+    }
+    return res;
+  }
+
+  /**
+   * The backend reports the cursor in desktop pixels. Claude works in screenshot pixels,
+   * so keep the cursor in the adapter's display space.
+   * @param {any} res
+   */
+  _rememberCursor(res) {
+    if (!res?.cursor) return;
+    const dw = res.desktopWidth || this.displayWidth;
+    const dh = res.desktopHeight || this.displayHeight;
+    this._lastCursor = [
+      Math.round((res.cursor[0] * this.displayWidth) / dw),
+      Math.round((res.cursor[1] * this.displayHeight) / dh),
+    ];
+  }
+
+  async _cursorText() {
+    const res = await this.desktop.batch([{ type: "wait", duration_ms: MIN_DURATION_MS }]);
+    if (!res.cursor) return "cursor position not reported by backend";
+    this._rememberCursor(res);
+    return `X=${this._lastCursor[0]},Y=${this._lastCursor[1]}`;
+  }
+
+  /**
+   * Handle a single Anthropic computer tool_use block.
+   * @param {{ id: string, name?: string, toolset_name?: string, input?: Record<string, any> }} toolUse
+   * @param {{ includeScreenshot?: boolean }} [options]
+   */
+  async handle(toolUse, options = {}) {
+    const call = this._call(toolUse);
+    const includeScreenshot = options.includeScreenshot !== false;
+
+    try {
+      const plan = this._plan(call.name, call.inp);
+      if (plan.kind === "screenshot") {
+        const shot = await this.desktop.screenshot({
+          format: this.screenshotFormat,
+          quality: this.screenshotQuality,
+          scale: this.screenshotScale,
+        });
+        return makeResult(call.id, call.toolset, [anthropicImageBlock(shot)]);
+      }
+
+      if (plan.kind === "cursor") {
+        return makeResult(call.id, call.toolset, [textBlock(await this._cursorText())]);
+      }
+
+      const res = await this._send(plan.actions, includeScreenshot);
+      /** @type {any[]} */
+      const content = [];
+      if (res.screenshot) {
+        content.push(anthropicImageBlock(res.screenshot));
+        if (plan.note) content.push(textBlock(plan.note));
+      } else {
+        content.push(textBlock(plan.note ?? `ok (${res.actionsExecuted} action executed)`));
+      }
+      return makeResult(call.id, call.toolset, content);
     } catch (err) {
-      return {
-        type: "tool_result",
-        tool_use_id: toolUseId,
-        is_error: true,
-        content: [{ type: "text", text: formatAdapterError(err) }],
-      };
+      return errorResult(call.id, call.toolset, formatAdapterError(err));
     }
   }
 
   /**
    * Handle a list of Anthropic tool_use blocks from one model turn.
-   * All actions are validated/mapped up front (all-or-nothing preflight) before any
-   * request is sent. Consecutive GUI actions (+ an optional trailing screenshot) are
-   * fused into a single Desktop.batch(..., { includeScreenshot: true }) call.
+   * Returns exactly one result per tool_use, in the same order.
    *
-   * @param {Array<{ id: string, name?: string, input?: Record<string, any> }>} toolUses
+   * Every call is checked before anything is sent. If one is invalid, nothing runs.
+   * Otherwise calls run in order, and after the first failure every later call is
+   * answered with `is_error` and "Not executed: an earlier computer action in this turn
+   * failed." Consecutive GUI actions (+ an optional trailing screenshot) are fused into
+   * a single Desktop.batch(..., { includeScreenshot: true }) call.
+   *
+   * @param {Array<{ id: string, name?: string, toolset_name?: string, input?: Record<string, any> }>} toolUses
    */
   async handleTurn(toolUses) {
     if (!toolUses || toolUses.length === 0) {
       return [];
     }
 
-    // All-or-nothing preflight: map and validate every action before sending any call.
-    /** @type {Array<{ toolUse: any, id: string, actionName: string, action: import("./models.d.ts").DesktopAction | null }>} */
-    const planned = [];
-    try {
-      for (const tu of toolUses) {
-        const inp = tu.input ?? {};
-        const actionName = String(inp.action ?? "");
-        const mapped = this._toDesktopAction(actionName, inp);
-        planned.push({
-          toolUse: tu,
-          id: String(tu.id),
-          actionName,
-          action: mapped,
-        });
+    const calls = toolUses.map((tu) => this._call(tu));
+    /** @type {Array<ReturnType<AnthropicComputerAdapter["_plan"]>>} */
+    const plans = [];
+    for (let idx = 0; idx < calls.length; idx++) {
+      try {
+        plans.push(this._plan(calls[idx].name, calls[idx].inp));
+      } catch (err) {
+        const msg = formatAdapterError(err);
+        const skipped = `Not executed: nothing in this turn was run because call ${idx + 1} is invalid (${msg}).`;
+        return calls.map((c, k) => errorResult(c.id, c.toolset, k < idx ? skipped : k === idx ? msg : NOT_EXECUTED));
       }
-    } catch (err) {
-      const msg = formatAdapterError(err);
-      return toolUses.map((tu) => ({
-        type: "tool_result",
-        tool_use_id: String(tu.id),
-        is_error: true,
-        content: [{ type: "text", text: msg }],
-      }));
     }
 
     /** @type {any[]} */
     const results = [];
-    /**
-     * @param {number} startIndex
-     * @param {string} msg
-     */
-    const failRemaining = (startIndex, msg) => {
-      for (let r = startIndex; r < planned.length; r++) {
-        results.push({
-          type: "tool_result",
-          tool_use_id: planned[r].id,
-          is_error: true,
-          content: [{ type: "text", text: msg }],
-        });
-      }
-    };
-
     let i = 0;
-    while (i < planned.length) {
-      const item = planned[i];
-
-      if (item.actionName === "screenshot" || item.actionName === "cursor_position") {
-        const singleRes = await this.handle(item.toolUse);
-        results.push(singleRes);
+    while (i < calls.length) {
+      if (plans[i].kind !== "actions") {
+        const single = await this.handle(toolUses[i]);
+        results.push(single);
         i += 1;
-        if (singleRes.is_error) {
-          const first = singleRes.content?.[0];
-          const msg = first && "text" in first ? first.text : "Desktop action failed.";
-          failRemaining(i, msg);
-          break;
-        }
+        if (single.is_error) break;
         continue;
       }
 
-      // Collect consecutive batchable GUI actions + optional trailing screenshot.
-      /** @type {Array<{ toolUse: any, id: string, action: import("./models.d.ts").DesktopAction }>} */
+      /** @type {number[]} */
       const group = [];
-      let trailingShotToolUse = null;
-
-      while (i < planned.length) {
-        const cur = planned[i];
-        if (cur.actionName === "screenshot") {
-          trailingShotToolUse = cur.toolUse;
-          i += 1;
-          break;
-        }
-        if (cur.actionName === "cursor_position") {
-          break;
-        }
-        const action = cur.actionName === "left_click_drag"
-          ? this._toDesktopAction(cur.actionName, cur.toolUse.input ?? {})
-          : cur.action;
-        if (!action) break;
-        group.push({ toolUse: cur.toolUse, id: cur.id, action });
+      while (i < calls.length && plans[i].kind === "actions") {
+        group.push(i);
+        i += 1;
+      }
+      let trailing = -1;
+      if (i < calls.length && plans[i].kind === "screenshot") {
+        trailing = i;
         i += 1;
       }
 
-      if (group.length === 0) continue;
-
       let res;
       try {
-        res = await this.desktop.batch(
-          group.map((g) => g.action),
-          {
-            coordinateSpace: this.displaySize,
-            includeScreenshot: true,
-            screenshotFormat: this.screenshotFormat,
-            screenshotQuality: this.screenshotQuality,
-            screenshotScale: this.screenshotScale,
-            settleMs: this.settleMs,
-          },
+        // A drag with no start point begins at the cursor, which earlier calls may have moved.
+        const actions = group.flatMap((j) =>
+          calls[j].name === "left_click_drag" ? this._plan(calls[j].name, calls[j].inp).actions : plans[j].actions,
         );
+        res = await this._send(actions, true);
       } catch (err) {
         const msg = formatAdapterError(err);
-        for (const g of group) {
-          results.push({
-            type: "tool_result",
-            tool_use_id: g.id,
-            is_error: true,
-            content: [{ type: "text", text: msg }],
-          });
-        }
-        if (trailingShotToolUse) {
-          results.push({
-            type: "tool_result",
-            tool_use_id: String(trailingShotToolUse.id),
-            is_error: true,
-            content: [{ type: "text", text: msg }],
-          });
-        }
-        failRemaining(i, msg);
+        for (const j of group) results.push(errorResult(calls[j].id, calls[j].toolset, msg));
         break;
       }
 
-      if (res.cursor) this._lastCursor = res.cursor;
-
       for (let k = 0; k < group.length; k++) {
-        const isLast = k === group.length - 1 && !trailingShotToolUse;
-        results.push({
-          type: "tool_result",
-          tool_use_id: group[k].id,
-          content:
-            isLast && res.screenshot
-              ? [anthropicImageBlock(res.screenshot)]
-              : [{ type: "text", text: `ok (batched ${k + 1}/${group.length})` }],
-        });
+        const j = group[k];
+        const isLast = k === group.length - 1 && trailing < 0;
+        const note = plans[j].note;
+        /** @type {any[]} */
+        let content;
+        if (isLast && res.screenshot) {
+          content = [anthropicImageBlock(res.screenshot)];
+          if (note) content.push(textBlock(note));
+        } else {
+          content = [textBlock(note ?? `ok (batched ${k + 1}/${group.length})`)];
+        }
+        results.push(makeResult(calls[j].id, calls[j].toolset, content));
       }
 
-      if (trailingShotToolUse) {
-        if (res.screenshot) {
-          results.push({
-            type: "tool_result",
-            tool_use_id: String(trailingShotToolUse.id),
-            content: [anthropicImageBlock(res.screenshot)],
-          });
-        } else {
-          try {
-            const shot = await this.desktop.screenshot({
+      if (trailing >= 0) {
+        const tc = calls[trailing];
+        try {
+          const shot =
+            res.screenshot ??
+            (await this.desktop.screenshot({
               format: this.screenshotFormat,
               quality: this.screenshotQuality,
               scale: this.screenshotScale,
-            });
-            results.push({
-              type: "tool_result",
-              tool_use_id: String(trailingShotToolUse.id),
-              content: [anthropicImageBlock(shot)],
-            });
-          } catch (err) {
-            const msg = formatAdapterError(err);
-            results.push({
-              type: "tool_result",
-              tool_use_id: String(trailingShotToolUse.id),
-              is_error: true,
-              content: [{ type: "text", text: msg }],
-            });
-            failRemaining(i, msg);
-            break;
-          }
+            }));
+          results.push(makeResult(tc.id, tc.toolset, [anthropicImageBlock(shot)]));
+        } catch (err) {
+          results.push(errorResult(tc.id, tc.toolset, formatAdapterError(err)));
+          break;
         }
       }
     }
 
+    for (const c of calls.slice(results.length)) {
+      results.push(errorResult(c.id, c.toolset, NOT_EXECUTED));
+    }
     return results;
   }
 }
