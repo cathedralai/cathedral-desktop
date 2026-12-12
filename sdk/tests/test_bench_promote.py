@@ -28,6 +28,7 @@ def _fake_report(label: str, *, create_ms: float, step_ms: float, gate_ok: bool 
         "steps_ok": gate_ok,
         "receipts_verified": gate_ok,
         "cleanup_confirmed": gate_ok,
+        "security_gate": {"passed": gate_ok, "simulated": False, "failures": [] if gate_ok else ["mock failure"]},
         "timings_ms": {
             "create_ms": create_ms,
             "step1_screenshot_ms": step_ms,
@@ -41,6 +42,7 @@ def _fake_report(label: str, *, create_ms: float, step_ms: float, gate_ok: bool 
     return {
         "schema": "cathedral_desktop_bench_v1",
         "recorded_at": "2026-12-12T19:00:00Z",
+        "mode": "live",
         "label": label,
         "summary": live_bench.summarize([run]),
         "runs": [run],

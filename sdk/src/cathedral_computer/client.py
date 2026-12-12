@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import time
 import urllib.error
@@ -108,6 +109,22 @@ def resolve_credentials(
 
 def new_idempotency_key(prefix: str = "cc") -> str:
     return f"{prefix}-{uuid.uuid4().hex}"
+
+
+_SERVER_TIMING_RE = re.compile(r"\b([a-z_]{1,32});dur=(\d+(?:\.\d+)?)")
+
+
+def parse_server_timing(header: str | None) -> dict[str, float]:
+    """Parse W3C Server-Timing durations (e.g. ``db;dur=12.3, broker;dur=450.0, box;dur=80, total;dur=470.2``)."""
+    if not header or not isinstance(header, str):
+        return {}
+    out: dict[str, float] = {}
+    for match in _SERVER_TIMING_RE.finditer(header):
+        try:
+            out[match.group(1)] = round(float(match.group(2)), 2)
+        except ValueError:
+            continue
+    return out
 
 
 def _extract_error(status: int, raw: bytes) -> tuple[str, str, dict[str, Any]]:
