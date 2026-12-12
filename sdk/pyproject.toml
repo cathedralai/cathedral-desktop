@@ -5,17 +5,24 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "cathedral-computer"
 version = "0.1.0"
-description = "Python SDK and MCP server for Cathedral sealed computer-use desktops (AMD SEV-SNP + guest-signed receipts)"
+description = "Python SDK and MCP server for Cathedral confidential desktops: a Linux desktop for an AI agent, on AMD SEV-SNP, with a signed receipt for each step"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "Cathedral" }]
+keywords = ["computer-use", "ai-agents", "desktop", "sandbox", "confidential-computing", "sev-snp", "mcp"]
 dependencies = []
 
 [project.optional-dependencies]
 anthropic = ["anthropic>=0.40"]
 openai = ["openai>=1.60"]
 dev = ["pytest>=8.0", "ruff>=0.6"]
+
+[project.urls]
+Homepage = "https://cathedral.computer"
+Repository = "https://github.com/cathedralai/cathedral-desktop"
+Documentation = "https://github.com/cathedralai/cathedral-desktop/tree/main/sdk#readme"
+Issues = "https://github.com/cathedralai/cathedral-desktop/issues"
 
 [project.scripts]
 cathedral-computer-mcp = "cathedral_computer.mcp_server:main"

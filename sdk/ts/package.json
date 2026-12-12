@@ -2,7 +2,18 @@
   "name": "@cathedral/computer",
   "version": "0.1.0",
   "private": true,
-  "description": "Zero-dependency TypeScript/ESM Computer Use SDK for Cathedral sealed desktops.",
+  "description": "TypeScript SDK for Cathedral confidential desktops: a Linux desktop for an AI agent, on AMD SEV-SNP. No dependencies.",
+  "homepage": "https://github.com/cathedralai/cathedral-desktop/tree/main/sdk/ts#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cathedralai/cathedral-desktop.git",
+    "directory": "sdk/ts"
+  },
+  "files": [
+    "src",
+    "examples",
+    "README.md"
+  ],
   "type": "module",
   "main": "./src/index.mjs",
   "types": "./src/index.d.ts",
