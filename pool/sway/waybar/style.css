@@ -1,20 +1,20 @@
-/* Cathedral Sway top bar + floating dock: obsidian glass, warm gold accents, alabaster ink. */
+/* Cathedral Sway top bar + floating dock: translucent obsidian glass, antique-gold hairline, alabaster ink. */
 * { font-family: "JetBrains Mono"; font-size: 12px; border: none; border-radius: 0; min-height: 0; }
-window#waybar.top { background: rgba(11, 13, 18, 0.92); color: #C9C6C0; border-bottom: 1px solid rgba(255, 255, 255, 0.08); }
-#workspaces button { padding: 0 8px; color: #7C828F; background: transparent; }
-#workspaces button.focused { color: #F2F1EE; border-bottom: 2px solid #D4B07A; }
+window#waybar.top { background: rgba(9, 10, 14, 0.84); color: #E2DFD7; border-bottom: 1px solid rgba(232, 204, 148, 0.22); }
+#workspaces button { padding: 0 9px; color: #8A8F9B; background: transparent; }
+#workspaces button.focused { color: #F5F2EB; border-bottom: 2px solid #D4B07A; }
 #workspaces button:hover { background: rgba(255, 255, 255, 0.06); box-shadow: none; }
-#custom-browser, #custom-terminal { padding: 0 11px; margin-left: 6px; color: #ECE9E1; background: rgba(255, 255, 255, 0.06); border-radius: 6px; }
-#custom-browser:hover, #custom-terminal:hover { background: rgba(212, 176, 122, 0.18); color: #F4DFAF; }
-#clock { color: #F2F1EE; font-weight: 500; }
+#custom-browser, #custom-terminal { padding: 0 12px; margin: 3px 0 3px 6px; color: #F2EFE8; background: rgba(255, 255, 255, 0.07); border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 999px; }
+#custom-browser:hover, #custom-terminal:hover { background: rgba(232, 204, 148, 0.20); border-color: rgba(232, 204, 148, 0.45); color: #F8E5B8; }
+#clock { color: #F5F2EB; font-weight: 500; }
 #cpu, #memory { padding: 0 10px; color: #A1A1A8; }
 
 /* Floating glass dock along the bottom. */
 window#waybar.dock { background: transparent; }
-window#waybar.dock .modules-center { background: rgba(16, 19, 27, 0.86); border: 1px solid rgba(212, 176, 122, 0.28); border-radius: 16px; padding: 5px 10px; margin-bottom: 10px; }
+window#waybar.dock .modules-center { background: rgba(14, 17, 24, 0.82); border: 1px solid rgba(232, 204, 148, 0.30); border-radius: 18px; padding: 5px 12px; margin-bottom: 10px; }
 window#waybar.dock #image { padding: 0 7px; }
-window#waybar.dock #image:hover { background: rgba(212, 176, 122, 0.16); border-radius: 10px; }
-#taskbar { margin-left: 8px; padding-left: 8px; border-left: 1px solid rgba(255, 255, 255, 0.12); }
+window#waybar.dock #image:hover { background: rgba(232, 204, 148, 0.18); border-radius: 12px; }
+#taskbar { margin-left: 8px; padding-left: 8px; border-left: 1px solid rgba(255, 255, 255, 0.14); }
 #taskbar button { padding: 0 6px; background: transparent; border-bottom: 2px solid transparent; }
 #taskbar button.active { border-bottom: 2px solid #D4B07A; }
-#taskbar button:hover { background: rgba(212, 176, 122, 0.14); box-shadow: none; }
+#taskbar button:hover { background: rgba(232, 204, 148, 0.16); box-shadow: none; }
