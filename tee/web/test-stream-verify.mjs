@@ -805,12 +805,17 @@ async function makeResponderPipe() {
   const decEntered = defer(), decGate = defer();
   const origDecrypt = subtle.decrypt.bind(subtle);
   const statuses = [];
+  const decDone = defer();
   let decCalls = 0;
+  let lateDecryptSucceeded = false;
   subtle.decrypt = async (...args) => {
     if (++decCalls === 2) {
       decEntered.resolve();
       await decGate.promise;
-      return origDecrypt(...args);
+      const plain = await origDecrypt(...args);
+      lateDecryptSucceeded = true;
+      decDone.resolve();
+      return plain;
     }
     return origDecrypt(...args);
   };
@@ -824,15 +829,17 @@ async function makeResponderPipe() {
     ac.abort(new Error('abort-before-late-success'));
     res = await openP;
     decGate.resolve();
+    await decDone.promise;
     await new Promise((r2) => setTimeout(r2, 20));
   } finally {
     decGate.resolve();
     subtle.decrypt = origDecrypt;
   }
   const sawOpenStatus = statuses.some((st) => st.startsWith('open '));
+  const detached = h.pipe.onbytes === null && h.pipe.onclose === null;
   check('successful late completion of readMessage2 after abort cannot establish a session',
-    /abort-before-late-success/.test(res?.error || '') && !res?.ok && !sawOpenStatus && h.getCloseCount() === 1 && unhandledRejections === 0,
-    JSON.stringify({ res, sawOpenStatus, closeCount: h.getCloseCount(), unhandledRejections }));
+    /abort-before-late-success/.test(res?.error || '') && !res?.ok && lateDecryptSucceeded && detached && !sawOpenStatus && h.getCloseCount() === 1 && unhandledRejections === 0,
+    JSON.stringify({ res, lateDecryptSucceeded, detached, sawOpenStatus, closeCount: h.getCloseCount(), unhandledRejections }));
 }
 
 // B1d: Fatal framing error during unresolved readMessage2 interrupts open() immediately!
