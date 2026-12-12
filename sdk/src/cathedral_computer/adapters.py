@@ -128,6 +128,24 @@ def _duration_ms(inp: dict[str, Any], default_s: float, limit_ms: int) -> tuple[
     return ms, float(raw), asked_ms > limit_ms
 
 
+class _SendFailed(Exception):
+    """A desktop batch failed. `sent` counts actions per call that went out in earlier batches."""
+
+    def __init__(self, cause: Exception, sent: dict[int, int], failed: list[int]) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+        self.sent = dict(sent)
+        self.failed = failed
+
+
+def _with_sent(text: str, sent: int, total: int) -> str:
+    """Add how far a split key repeat got, when some of it was sent before the failure."""
+    if not sent:
+        return text
+    sep = " " if text.endswith(".") else ". "
+    return f"{text}{sep}{sent} of {total} key presses were sent before the failure."
+
+
 @dataclass
 class _Call:
     id: str
@@ -315,20 +333,57 @@ class AnthropicComputerAdapter:
         tu_id, name, inp = self._extract_action(tool_use)
         return _Call(tu_id, _toolset_name(tool_use), name, inp)
 
-    def _send(self, actions: list[dict[str, Any]], include_screenshot: bool) -> Any:
-        """Send actions in batches of at most 64. Only the last batch asks for a screenshot."""
+    @staticmethod
+    def _pack(action_lists: list[list[dict[str, Any]]]) -> list[list[tuple[int, list[dict[str, Any]]]]]:
+        """Pack whole calls into batches of at most 64 actions.
+
+        A call is split only when it alone has more than 64 actions. Each batch lists
+        (call index, that call's actions in this batch).
+        """
+        batches: list[list[tuple[int, list[dict[str, Any]]]]] = []
+        cur: list[tuple[int, list[dict[str, Any]]]] = []
+        used = 0
+        for idx, acts in enumerate(action_lists):
+            if len(acts) > _MAX_BATCH_ACTIONS:
+                if cur:
+                    batches.append(cur)
+                    cur, used = [], 0
+                for start in range(0, len(acts), _MAX_BATCH_ACTIONS):
+                    batches.append([(idx, acts[start : start + _MAX_BATCH_ACTIONS])])
+                continue
+            if used + len(acts) > _MAX_BATCH_ACTIONS:
+                batches.append(cur)
+                cur, used = [], 0
+            cur.append((idx, acts))
+            used += len(acts)
+        if cur:
+            batches.append(cur)
+        return batches
+
+    def _send(self, action_lists: list[list[dict[str, Any]]], include_screenshot: bool) -> Any:
+        """Send the calls' actions in batches. Only the last batch asks for a screenshot.
+
+        Raises _SendFailed when a batch fails. It says which calls had actions in the
+        failed batch and how many actions of each call went out before it.
+        """
+        batches = self._pack(action_lists)
+        sent: dict[int, int] = {}
         res = None
-        for start in range(0, len(actions), _MAX_BATCH_ACTIONS):
-            last = start + _MAX_BATCH_ACTIONS >= len(actions)
-            res = self.desktop.batch(
-                actions[start : start + _MAX_BATCH_ACTIONS],
-                coordinate_space=self.display_size,
-                include_screenshot=include_screenshot and last,
-                settle_ms=self.settle_ms,
-                screenshot_format=self.format,
-                screenshot_quality=self.quality,
-                screenshot_scale=self.scale,
-            )
+        for k, batch in enumerate(batches):
+            try:
+                res = self.desktop.batch(
+                    [a for _, part in batch for a in part],
+                    coordinate_space=self.display_size,
+                    include_screenshot=include_screenshot and k == len(batches) - 1,
+                    settle_ms=self.settle_ms,
+                    screenshot_format=self.format,
+                    screenshot_quality=self.quality,
+                    screenshot_scale=self.scale,
+                )
+            except Exception as exc:
+                raise _SendFailed(exc, sent, [idx for idx, _ in batch]) from exc
+            for idx, part in batch:
+                sent[idx] = sent.get(idx, 0) + len(part)
         return res
 
     def _cursor_text(self) -> str:
@@ -357,7 +412,12 @@ class AnthropicComputerAdapter:
             if plan.kind == "cursor":
                 return _result(tu_id, ts, [_text_block(self._cursor_text())])
 
-            res = self._send(plan.actions, include_screenshot)
+            try:
+                res = self._send([plan.actions], include_screenshot)
+            except _SendFailed as sf:
+                # Tell the model how far a split key repeat got before the failure.
+                sf.cause.sent_note = (sf.sent.get(0, 0), len(plan.actions))  # type: ignore[attr-defined]
+                raise sf.cause from None
             content: list[dict[str, Any]] = []
             if res.screenshot:
                 content.append(_anthropic_image_block(res.screenshot))
@@ -369,7 +429,10 @@ class AnthropicComputerAdapter:
         except DesktopInputUncertainError as exc:
             content = [
                 _text_block(
-                    f"The last action may have partially run ({exc}). Check the screen before repeating."
+                    _with_sent(
+                        f"The last action may have partially run ({exc}). Check the screen before repeating.",
+                        *getattr(exc, "sent_note", (0, 0)),
+                    )
                 )
             ]
             try:
@@ -381,7 +444,11 @@ class AnthropicComputerAdapter:
                 pass
             return _result(tu_id, ts, content)
         except Exception as exc:
-            return _error_result(tu_id, ts, f"{type(exc).__name__}: {exc}")
+            return _error_result(
+                tu_id,
+                ts,
+                _with_sent(f"{type(exc).__name__}: {exc}", *getattr(exc, "sent_note", (0, 0))),
+            )
 
     def handle_turn(self, tool_uses: list[Any]) -> list[dict[str, Any]]:
         """Execute a full turn of Anthropic tool_use blocks, fusing consecutive actions into 1 batch call.
@@ -431,22 +498,31 @@ class AnthropicComputerAdapter:
                 trailing = i
                 i += 1
 
-            actions = [a for j in group for a in plans[j].actions]
             try:
-                res = self._send(actions, True)
-            except (DesktopInputUncertainError, TimeoutError, OSError) as exc:
-                # A timeout or dropped connection after the POST may follow input that already ran.
-                text = (
-                    f"Desktop action outcome uncertain (input may already have been sent, "
-                    f"not retried): {exc}. Take a screenshot to inspect state before acting again."
-                )
-                results.extend(_error_result(calls[j].id, calls[j].toolset, text) for j in group)
-                break
-            except Exception as exc:
-                text = f"Desktop action error: {exc}" if isinstance(exc, CathedralError) else (
-                    f"Desktop action error: {type(exc).__name__}: {exc}"
-                )
-                results.extend(_error_result(calls[j].id, calls[j].toolset, text) for j in group)
+                res = self._send([plans[j].actions for j in group], True)
+            except _SendFailed as sf:
+                exc = sf.cause
+                if isinstance(exc, (DesktopInputUncertainError, TimeoutError, OSError)):
+                    # A timeout or dropped connection after the POST may follow input that already ran.
+                    text = (
+                        f"Desktop action outcome uncertain (input may already have been sent, "
+                        f"not retried): {exc}. Take a screenshot to inspect state before acting again."
+                    )
+                elif isinstance(exc, CathedralError):
+                    text = f"Desktop action error: {exc}"
+                else:
+                    text = f"Desktop action error: {type(exc).__name__}: {exc}"
+                # Calls whose actions all went out in earlier batches succeeded. Calls in the
+                # failed batch get the error. Calls after it were never sent.
+                first_failed = min(sf.failed)
+                for pos, j in enumerate(group):
+                    if pos < first_failed:
+                        results.append(_result(calls[j].id, calls[j].toolset, [_text_block(plans[j].note or "OK")]))
+                    elif pos in sf.failed:
+                        err = _with_sent(text, sf.sent.get(pos, 0), len(plans[j].actions))
+                        results.append(_error_result(calls[j].id, calls[j].toolset, err))
+                    else:
+                        results.append(_error_result(calls[j].id, calls[j].toolset, _NOT_EXECUTED))
                 break
 
             for pos, j in enumerate(group):
