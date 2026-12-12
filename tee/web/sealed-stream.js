@@ -289,7 +289,7 @@ export class SealedStream {
         const named = bound?.sealed_stream;
         if (named?.schema !== 'sealed-stream/v1' || typeof named.x25519_public_b64 !== 'string') throw new Error('binding has no sealed_stream key');
         if (!equal(Uint8Array.from(atob(named.x25519_public_b64), (c) => c.charCodeAt(0)), rs)) throw new Error('binding names a different stream key than the box presented');
-        if (verify.tlsSpki && bound.tls_spki_sha256 !== hex(await sha256(verify.tlsSpki))) throw new Error('binding names a different TLS key');
+        if (verify.tlsSpki && bound.tls_spki_sha256 !== hex(await runWithOpenAbort(() => sha256(verify.tlsSpki)))) throw new Error('binding names a different TLS key');
         const certs = {};
         for (const k of ['vcek', 'ask', 'ark']) {
           if (verify.certs?.[k]) certs[k] = copyBytes(verify.certs[k]);
@@ -301,9 +301,9 @@ export class SealedStream {
           if (fetched) certs.vcek = copyBytes(fetched);
         }
         if (signal?.aborted) checkOpenAlive();
-        const binding = { first: await sha256(bindingBytes), second: null };
+        const binding = { first: await runWithOpenAbort(() => sha256(bindingBytes)), second: null };
         s.certs = certs;
-        s.attestation = await verifySnp({ report, certs, product: verify.product, binding, allowedMeasurements: verify.allowedMeasurements || [], allowAnyMeasurement: verify.allowAnyMeasurement === true, minTcb: verify.minTcb });
+        s.attestation = await runWithOpenAbort(() => verifySnp({ report, certs, product: verify.product, binding, allowedMeasurements: verify.allowedMeasurements || [], allowAnyMeasurement: verify.allowAnyMeasurement === true, minTcb: verify.minTcb }));
         s.attestation.binding = bound;
         checkOpenAlive();
         onstatus(`attested ${s.attestation.measurement.slice(0, 12)}${s.attestation.testMode ? ' (any build accepted)' : ''}`);
@@ -313,7 +313,7 @@ export class SealedStream {
       // passing independent copies so callback mutation cannot alter handshake or stored state.
       const verifiedRs = copyBytes(rs);
       const verifiedReport = report ? copyBytes(report) : null;
-      const prologue = cat(te.encode(PROLOGUE), await sha256(verifiedReport || new Uint8Array(0)));
+      const prologue = cat(te.encode(PROLOGUE), await runWithOpenAbort(() => sha256(verifiedReport || new Uint8Array(0))));
       const box = s.attestation.binding?.sealed_stream?.x25519_public_b64 || btoa(String.fromCharCode(...verifiedRs));
       const snapBinding = () => (s.attestation.binding ? structuredClone(s.attestation.binding) : null);
       const snapCerts = () => (s.certs ? structuredClone(s.certs) : null);
@@ -344,16 +344,18 @@ export class SealedStream {
         : ticket;
       checkOpenAlive();
       if (typeof ticketText !== 'string') throw new Error('ticket must be a string');
-      const hs = await Handshake.create(prologue, verifiedRs);
-      const msg1 = await hs.writeMessage1(te.encode(JSON.stringify({ target, ticket: ticketText })));
+      const hs = await runWithOpenAbort(() => Handshake.create(prologue, verifiedRs));
+      const msg1 = await runWithOpenAbort(() => hs.writeMessage1(te.encode(JSON.stringify({ target, ticket: ticketText }))));
       checkOpenAlive();
       pipe.send(frame(msg1));
-      const ready = JSON.parse(td.decode(await hs.readMessage2(await frames.next())));
+      const msg2 = await frames.next();
+      if (signal?.aborted) checkOpenAlive();
+      const ready = JSON.parse(td.decode(await hs.readMessage2(msg2)));
       // Preserve an authenticated guest refusal even if the peer closes the socket immediately after msg 2.
       if (signal?.aborted) checkOpenAlive();
       if (!ready.ok) throw new Error(`box refused: ${ready.error}`);
       checkOpenAlive();
-      const { send, recv } = await hs.split();
+      const { send, recv } = await runWithOpenAbort(() => hs.split());
       checkOpenAlive();
       s.send_ = send; s.recv_ = recv; s.target = target;
       onstatus(`open ${target}`);
@@ -361,7 +363,7 @@ export class SealedStream {
       // Transfer ownership atomically to the returned stream: opening-scoped signal and onclose terminate here.
       externalWatch?.removeEventListener('abort', onExternalAbort);
       frames.onFail = null;
-      pipe.onclose = () => frames.fail(new Error('pipe closed'));
+      pipe.onclose = () => frames.fail(new Error(frames.buf.length > 0 ? 'truncated frame' : 'pipe closed'));
       opened = true;
       s.loop();
       return s;

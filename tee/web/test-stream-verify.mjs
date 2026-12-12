@@ -51,6 +51,7 @@ function nonce(n) { const iv = new Uint8Array(12); new DataView(iv.buffer).setBi
 // Minimal Noise_NK_25519_AESGCM_SHA256 responder to decrypt message 1 and reply with message 2.
 async function noiseResponderHandle(staticPair, staticPub, reportBytes, framedMsg1, replyObj) {
   const msg1Len = new DataView(framedMsg1.buffer, framedMsg1.byteOffset).getUint32(0);
+  if (framedMsg1.length !== 4 + msg1Len) throw new Error(`msg1 length mismatch: ${framedMsg1.length} !== ${4 + msg1Len}`);
   const msg1 = framedMsg1.slice(4, 4 + msg1Len);
   const name = te.encode('Noise_NK_25519_AESGCM_SHA256');
   let h = name.length <= 32 ? cat(name, new Uint8Array(32 - name.length)) : await sha256(name);
@@ -236,7 +237,9 @@ check('failed verification skips both checkAttestation and ticket before message
 // Verified SNP report + binding + certs + staticKey immutability across callbacks:
 {
   const origDigest = subtle.digest.bind(subtle);
+  const origEncrypt = subtle.encrypt.bind(subtle);
   const digestInputs = [];
+  const encryptedPlaintexts = [];
   const expectedReportHash = await sha256(report);
   const name = te.encode('Noise_NK_25519_AESGCM_SHA256');
   const h0 = name.length <= 32 ? cat(name, new Uint8Array(32 - name.length)) : await sha256(name);
@@ -248,6 +251,10 @@ check('failed verification skips both checkAttestation and ticket before message
   subtle.digest = async (alg, data) => {
     digestInputs.push(new Uint8Array(data instanceof ArrayBuffer ? data : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)));
     return origDigest(alg, data);
+  };
+  subtle.encrypt = async (alg, key, data) => {
+    encryptedPlaintexts.push(new Uint8Array(data instanceof ArrayBuffer ? data : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)));
+    return origEncrypt(alg, key, data);
   };
   try {
     r = await openWithHooks(
@@ -272,13 +279,16 @@ check('failed verification skips both checkAttestation and ticket before message
     );
   } finally {
     subtle.digest = origDigest;
+    subtle.encrypt = origEncrypt;
   }
   const sawOriginalPrologue = digestInputs.some((buf) => equal(buf, expectedPrologueMix));
   const sawOriginalRs = digestInputs.some((buf) => equal(buf, expectedRsMix));
   const callerCertIntact = equal(certs.vcek, vcekCopy);
-  check('verified report, staticKey, certs, binding and attestation stay immutable across callback mutation',
-    ticketSawIntact && callerCertIntact && sawOriginalPrologue && sawOriginalRs && r.sent.length === 2,
-    JSON.stringify({ ticketSawIntact, callerCertIntact, sawOriginalPrologue, sawOriginalRs, sent: r.sent.length }));
+  const snpMsg1Plaintext = encryptedPlaintexts.length ? JSON.parse(td.decode(encryptedPlaintexts[0])) : null;
+  const snpTicketOk = snpMsg1Plaintext?.target === 'vnc' && snpMsg1Plaintext?.ticket === 'grant-for-' + boxB64;
+  check('verified SNP report path encrypts exact minted ticket/target and keeps report, staticKey, certs, binding immutable',
+    ticketSawIntact && callerCertIntact && sawOriginalPrologue && sawOriginalRs && snpTicketOk && r.sent.length === 2,
+    JSON.stringify({ ticketSawIntact, callerCertIntact, sawOriginalPrologue, sawOriginalRs, snpMsg1Plaintext, sent: r.sent.length }));
 }
 
 // Pre-aborted AbortSignal: nothing sent (not even HELLO), neither hook called, pipe closed once.
@@ -611,35 +621,36 @@ async function makeResponderPipe() {
     JSON.stringify({ res, liveSent: sent.length, closeCalls }));
 }
 
-// B2: Abort firing AFTER ticket resolves and DURING Handshake/writeMessage1 prevents NK message 1 transmission!
+// B2: Abort while writeMessage1 subtle.generateKey is deliberately unresolved settles open() boundedly and blocks msg 1!
 {
   const ac = new AbortController();
   const h = makeHookPipe();
+  const genEntered = defer(), genGate = defer();
   const origGen = subtle.generateKey.bind(subtle);
-  let abortedDuringMsg1 = false;
   subtle.generateKey = async (...args) => {
-    const res = await origGen(...args);
-    if (!abortedDuringMsg1) {
-      abortedDuringMsg1 = true;
-      ac.abort(new Error('abort-during-writeMessage1'));
-    }
-    return res;
+    genEntered.resolve();
+    await genGate.promise;
+    return origGen(...args);
   };
-  let err = null;
+  const openP = SealedStream.open({
+    pipe: h.pipe, target: 'vnc', signal: ac.signal,
+    verify: { certs, allowedMeasurements: [measurement] },
+    ticket: async (a) => 'grant-for-' + a.box,
+  }).catch((e) => ({ error: e.message }));
+  let res;
   try {
-    await SealedStream.open({
-      pipe: h.pipe, target: 'vnc', signal: ac.signal,
-      verify: { certs, allowedMeasurements: [measurement] },
-      ticket: async (a) => 'grant-for-' + a.box,
-    });
-  } catch (e) {
-    err = e.message;
+    await genEntered.promise;
+    ac.abort(new Error('abort-during-writeMessage1'));
+    // Must settle boundedly BEFORE genGate resolves!
+    res = await openP;
   } finally {
+    genGate.resolve();
     subtle.generateKey = origGen;
   }
-  check('aborting after ticket resolves during writeMessage1 blocks NK message 1 transmission',
-    abortedDuringMsg1 && /abort-during-writeMessage1/.test(err || '') && h.sent.length === 1 && h.getCloseCount() === 1,
-    JSON.stringify({ abortedDuringMsg1, err, liveSent: h.sent.length, closeCount: h.getCloseCount() }));
+  await new Promise((r2) => setTimeout(r2, 20));
+  check('aborting while writeMessage1 is unresolved settles open immediately and blocks NK message 1',
+    /abort-during-writeMessage1/.test(res?.error || '') && h.sent.length === 1 && h.getCloseCount() === 1,
+    JSON.stringify({ res, liveSent: h.sent.length, closeCount: h.getCloseCount() }));
 }
 
 // Runtime without AbortSignal.any() must fail closed before HELLO with pipe cleanup when signal is supplied.
