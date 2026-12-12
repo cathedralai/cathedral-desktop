@@ -16,7 +16,7 @@ import time
 from decimal import Decimal
 from typing import Any, Literal
 
-from .client import CathedralHTTPClient, new_idempotency_key
+from .client import CathedralHTTPClient, new_idempotency_key, parse_server_timing
 from .errors import (
     DesktopAPIError,
     DesktopControlDisabledError,
@@ -586,6 +586,7 @@ class Desktop:
         receipt_url: str | None,
         latency_ms: float,
         summary: str,
+        server_timing: dict[str, float] | None = None,
     ) -> None:
         self._steps.append(
             StepReceipt(
@@ -597,6 +598,7 @@ class Desktop:
                 latency_ms=round(latency_ms, 2),
                 timestamp_utc=_utc_now(),
                 summary=summary,
+                server_timing=server_timing or None,
             )
         )
 
@@ -664,6 +666,7 @@ class Desktop:
         duration_ms: int,
         receipt_id: str | None,
         receipt_url: str | None,
+        server_timing: dict[str, float] | None = None,
     ) -> Screenshot:
         if (width <= 0 or height <= 0) and raw:
             parsed = parse_image_dimensions(raw)
@@ -687,6 +690,7 @@ class Desktop:
             duration_ms=duration_ms,
             receipt_id=receipt_id,
             receipt_url=receipt_url,
+            server_timing=server_timing or None,
         )
 
     def screenshot(
@@ -724,6 +728,7 @@ class Desktop:
                 backend = f"native:{headers.get('x-desktop-backend', 'x11')}"
                 rid = headers.get("x-room-receipt-id")
                 rurl = headers.get("x-room-receipt-url")
+                st = parse_server_timing(headers.get("server-timing")) or None
                 shot = self._build_screenshot(
                     raw,
                     fmt=format,
@@ -741,8 +746,11 @@ class Desktop:
                     duration_ms=int(headers.get("x-desktop-duration-ms") or elapsed_ms),
                     receipt_id=rid,
                     receipt_url=rurl,
+                    server_timing=st,
                 )
-                self._record_step("screenshot", backend, rid, rurl, elapsed_ms, f"screenshot {format} {scale}%")
+                self._record_step(
+                    "screenshot", backend, rid, rurl, elapsed_ms, f"screenshot {format} {scale}%", server_timing=st
+                )
                 return shot
             except Exception as exc:
                 if not self._should_fallback_error(exc):
@@ -827,7 +835,7 @@ class Desktop:
         t0 = time.monotonic()
         if self._should_try_native():
             try:
-                body, _ = self._client.request_json(
+                body, headers = self._client.request_json(
                     "POST",
                     f"/v1/sandboxes/{self.id}/desktop/input",
                     json_body=req_body,
@@ -835,6 +843,7 @@ class Desktop:
                 )
                 self._native_available = True
                 elapsed_ms = (time.monotonic() - t0) * 1000.0
+                st = parse_server_timing(headers.get("server-timing")) or None
                 return self._parse_action_result(
                     body,
                     backend_prefix="native",
@@ -842,6 +851,7 @@ class Desktop:
                     receipt_url=body.get("room_receipt_url"),
                     elapsed_ms=elapsed_ms,
                     summary=summary,
+                    server_timing=st,
                 )
             except Exception as exc:
                 if not self._should_fallback_error(exc):
@@ -869,6 +879,7 @@ class Desktop:
         receipt_url: str | None,
         elapsed_ms: float,
         summary: str,
+        server_timing: dict[str, float] | None = None,
     ) -> ActionResult:
         backend = f"{backend_prefix}:{data.get('backend', 'x11')}"
         dw = int(data["desktop_width"]) if data.get("desktop_width") else None
@@ -904,7 +915,9 @@ class Desktop:
                 receipt_url=receipt_url,
             )
 
-        self._record_step("input", backend, receipt_id, receipt_url, elapsed_ms, summary)
+        self._record_step(
+            "input", backend, receipt_id, receipt_url, elapsed_ms, summary, server_timing=server_timing
+        )
         return ActionResult(
             ok=bool(data.get("ok", True)),
             backend=backend,
@@ -916,6 +929,7 @@ class Desktop:
             screenshot=shot_obj,
             receipt_id=receipt_id,
             receipt_url=receipt_url,
+            server_timing=server_timing or None,
         )
 
     def move(self, x: int, y: int, **kwargs: Any) -> ActionResult:

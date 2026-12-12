@@ -73,7 +73,11 @@ def verify_candidate_report(report_path: Path, *, allow_force: bool = False) -> 
     summary = data.get("summary") or {}
     comp = data.get("comparison") or {}
     gate_ok = bool(summary.get("gate_passed", False))
+    sec_ok = summary.get("security_gate_passed")
     promotable = bool(comp.get("promotable", False))
+    if sec_ok is False:
+        failures = "; ".join(summary.get("gate_failures") or ["security qualification gate failed"])
+        raise RuntimeError(f"Refusing promotion: HARD SECURITY GATE FAILED ({failures}). Cannot be bypassed.")
     if not gate_ok and not allow_force:
         failures = "; ".join(summary.get("gate_failures") or ["unknown gate failure"])
         raise RuntimeError(f"Refusing promotion: safety gate FAILED ({failures}).")

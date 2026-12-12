@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Tests for Server-Timing parsing and the hard Security Qualification Gate."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "sdk" / "src"))
+sys.path.insert(0, str(REPO_ROOT / "sdk" / "tests"))
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+from cathedral_computer.client import parse_server_timing  # noqa: E402
+import desktop_promote  # noqa: E402
+import live_bench  # noqa: E402
+import security_gate  # noqa: E402
+
+SAMPLE_DIGEST = "ghcr.io/cathedralai/cathedral-desktop@sha256:" + ("a" * 64)
+
+
+class TestServerTimingAndSecurityGate(unittest.TestCase):
+    def test_parse_server_timing_extracts_all_hops(self) -> None:
+        parsed = parse_server_timing("db;dur=41.2, broker;dur=3120.5, box;dur=185, total;dur=3164.0")
+        self.assertEqual(parsed, {"db": 41.2, "broker": 3120.5, "box": 185.0, "total": 3164.0})
+        self.assertEqual(parse_server_timing(None), {})
+        self.assertEqual(parse_server_timing(""), {})
+
+    def test_security_gate_passes_clean_sandbox_and_fails_every_violation(self) -> None:
+        clean = security_gate.evaluate_probe_payload({
+            "mknod_rc": 1,
+            "mount_rc": 32,
+            "status": "Name:\tpython3\nCapEff:\t0000000000000000\n",
+            "tcp": "  sl  local_address rem_address   st\n   0: 0100007F:17C0 00000000:0000 0A\n",
+            "tcp6": "",
+            "env": "DISPLAY=:1\nHOME=/home/room\n",
+        })
+        self.assertTrue(clean["passed"])
+        self.assertEqual(clean["failures"], [])
+
+        # Non-loopback 0.0.0.0 listener -> FAIL
+        bad_net = security_gate.evaluate_probe_payload({
+            "mknod_rc": 1,
+            "mount_rc": 32,
+            "status": "CapEff:\t0000000000000000\n",
+            "tcp": "  sl  local_address rem_address   st\n   0: 00000000:17C0 00000000:0000 0A\n",
+            "tcp6": "",
+            "env": "DISPLAY=:1\n",
+        })
+        self.assertFalse(bad_net["passed"])
+        self.assertTrue(any("non-loopback" in f for f in bad_net["failures"]))
+
+        # CAP_SYS_ADMIN set -> FAIL
+        bad_cap = security_gate.evaluate_probe_payload({
+            "mknod_rc": 1,
+            "mount_rc": 32,
+            "status": f"CapEff:\t{(1 << 21):016x}\n",
+            "tcp": "",
+            "tcp6": "",
+            "env": "",
+        })
+        self.assertFalse(bad_cap["passed"])
+        self.assertTrue(any("CAP_SYS_ADMIN" in f for f in bad_cap["failures"]))
+
+        # mknod or mount succeeds -> FAIL
+        bad_iso = security_gate.evaluate_probe_payload({
+            "mknod_rc": 0,
+            "mount_rc": 0,
+            "status": "CapEff:\t0000000000000000\n",
+            "tcp": "",
+            "tcp6": "",
+            "env": "SUPABASE_SECRET_KEY=leaked\n",
+        })
+        self.assertFalse(bad_iso["passed"])
+        self.assertGreaterEqual(len(bad_iso["failures"]), 3)
+
+    def test_security_gate_failure_hard_blocks_promotion_even_with_force(self) -> None:
+        run = {
+            "run": 1,
+            "steps_ok": True,
+            "receipts_verified": True,
+            "cleanup_confirmed": True,
+            "security_gate": {"passed": False, "failures": ["tcp LISTEN on non-loopback 00000000:6080"]},
+            "timings_ms": {
+                "create_ms": 500.0,
+                "step1_screenshot_ms": 50.0,
+                "step5_scroll_with_shot_ms": 50.0,
+                "delete_ms": 50.0,
+            },
+            "steps": [{"server_timing": {"db": 10.0, "broker": 200.0, "box": 40.0, "total": 215.0}}],
+        }
+        summary = live_bench.summarize([run])
+        self.assertFalse(summary["gate_passed"])
+        self.assertFalse(summary["security_gate_passed"])
+        self.assertEqual(summary["score"], 0.0)
+        self.assertEqual(summary["server_timing_p50_ms"]["box"], 40.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cand_dir = Path(tmp) / "candidates"
+            cand_dir.mkdir(parents=True)
+            (cand_dir / "pr-99.json").write_text(
+                json.dumps({"summary": summary, "comparison": {"promotable": True}}),
+                encoding="utf-8",
+            )
+            # Even with --force on --target escape, security gate failure MUST be refused!
+            rc = desktop_promote.main([
+                "--bench-dir", tmp, "--pr", "99", "--target", "escape", "--digest", SAMPLE_DIGEST, "--force",
+            ])
+            self.assertEqual(rc, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

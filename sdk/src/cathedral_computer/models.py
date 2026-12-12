@@ -39,6 +39,7 @@ class Screenshot:
     duration_ms: int
     receipt_id: str | None = None
     receipt_url: str | None = None
+    server_timing: dict[str, float] | None = None
 
     @property
     def base64(self) -> str:
@@ -69,6 +70,7 @@ class ActionResult:
     screenshot: Screenshot | None = None
     receipt_id: str | None = None
     receipt_url: str | None = None
+    server_timing: dict[str, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -81,6 +83,7 @@ class ExecResult:
     duration_ms: int
     receipt_id: str | None = None
     receipt_url: str | None = None
+    server_timing: dict[str, float] | None = None
     timed_out: bool = False
 
 
@@ -96,6 +99,7 @@ class StepReceipt:
     latency_ms: float
     timestamp_utc: str
     summary: str
+    server_timing: dict[str, float] | None = None
 
 
 @dataclass(frozen=True)

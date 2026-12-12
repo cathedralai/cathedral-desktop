@@ -26,8 +26,10 @@ from typing import Any
 
 # Allow running directly from repo root without editable install
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from cathedral_computer import Desktop  # noqa: E402
+from security_gate import run_security_gate  # noqa: E402
 
 
 def percentile(values: list[float], p: float) -> float:
@@ -46,6 +48,8 @@ def run_one_room(
     max_spend_usd: float,
     transport: str,
     image: str | None = None,
+    security_gate: bool = False,
+    local_sim: bool = False,
     api_key: str | None = None,
     api_base: str | None = None,
 ) -> dict[str, Any]:
@@ -102,6 +106,10 @@ def run_one_room(
         )
         timings["step5_scroll_with_shot_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
 
+        sec_result: dict[str, Any] | None = None
+        if security_gate:
+            sec_result = run_security_gate(desktop, local_sim=local_sim)
+
         report = desktop.receipts(include_remote=True, verify=True)
         step_receipts = [s.__dict__ for s in report.steps]
         verification = report.verification
@@ -128,6 +136,7 @@ def run_one_room(
             "screenshot_size": [shot.width, shot.height],
             "steps_ok": all([r2.ok, r3.ok, r4.ok, r5.ok, r5.screenshot is not None]),
             "receipts_verified": receipts_verified,
+            "security_gate": sec_result,
             "step_receipt_ids": report.step_receipt_ids,
             "verification": verification,
             "timings_ms": timings,
@@ -163,7 +172,7 @@ def compute_score(summary: dict[str, Any]) -> float:
 
 
 def evaluate_gate(runs: list[dict[str, Any]]) -> tuple[bool, list[str]]:
-    """Hard safety & reliability gate: every run must pass steps, receipts, and cleanup."""
+    """Hard safety, security & reliability gate: steps, receipts, cleanup, and isolation."""
     failures: list[str] = []
     if not runs:
         return False, ["no benchmark runs recorded"]
@@ -174,7 +183,25 @@ def evaluate_gate(runs: list[dict[str, Any]]) -> tuple[bool, list[str]]:
             failures.append(f"run {idx}: step receipts not verified")
         if r.get("cleanup_confirmed") is False:
             failures.append(f"run {idx}: room cleanup not confirmed")
+        sec = r.get("security_gate")
+        if isinstance(sec, dict) and not sec.get("passed"):
+            for sf in sec.get("failures") or ["security gate failed"]:
+                failures.append(f"run {idx}: security: {sf}")
     return len(failures) == 0, failures
+
+
+def summarize_server_timing(runs: list[dict[str, Any]]) -> dict[str, float]:
+    """Compute per-hop Server-Timing p50s (db, broker, box, total) across recorded steps."""
+    buckets: dict[str, list[float]] = {}
+    for r in runs:
+        for s in r.get("steps") or []:
+            st = s.get("server_timing")
+            if not isinstance(st, dict):
+                continue
+            for hop, val in st.items():
+                if isinstance(val, (int, float)):
+                    buckets.setdefault(str(hop), []).append(float(val))
+    return {hop: round(statistics.median(vals), 2) for hop, vals in sorted(buckets.items()) if vals}
 
 
 def summarize(runs: list[dict[str, Any]]) -> dict[str, Any]:
@@ -208,6 +235,12 @@ def summarize(runs: list[dict[str, Any]]) -> dict[str, Any]:
             "min": round(min(all_step_ms), 2),
             "max": round(max(all_step_ms), 2),
         }
+    st_p50 = summarize_server_timing(runs)
+    if st_p50:
+        summary["server_timing_p50_ms"] = st_p50
+    sec_runs = [r["security_gate"] for r in runs if isinstance(r.get("security_gate"), dict)]
+    if sec_runs:
+        summary["security_gate_passed"] = all(bool(s.get("passed")) for s in sec_runs)
     gate_ok, gate_failures = evaluate_gate(runs)
     summary["gate_passed"] = gate_ok
     summary["gate_failures"] = gate_failures
@@ -306,6 +339,7 @@ def main() -> int:
     ap.add_argument("--transport", choices=("auto", "native", "exec"), default="auto")
     ap.add_argument("--local-sim", action="store_true", help="Run against local loopback mock Cathedral server")
     ap.add_argument("--local-sim-native", action=argparse.BooleanOptionalAction, default=False, help="Enable native /desktop/* in --local-sim")
+    ap.add_argument("--security-gate", action=argparse.BooleanOptionalAction, default=False, help="Run in-room isolation/security qualification checks")
     ap.add_argument("--compare", default=None, help="Path to a baseline JSON report to compare against")
     ap.add_argument("--require-improvement-pct", type=float, default=0.0, help="Min score delta %% required when --compare is set")
     ap.add_argument("--out", default=None, help="Optional JSON output file path")
@@ -332,6 +366,8 @@ def main() -> int:
                 keep_alive=args.keep_alive,
                 max_spend_usd=args.max_spend_usd,
                 transport=args.transport,
+                security_gate=args.security_gate,
+                local_sim=args.local_sim,
                 api_key=api_key,
                 api_base=api_base,
             )

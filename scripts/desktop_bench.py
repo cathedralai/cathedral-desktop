@@ -170,6 +170,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
     ]
     if image:
         cli.extend(["--image", image])
+    if getattr(args, "security_gate", True):
+        cli.append("--security-gate")
     if args.local_sim:
         cli.append("--local-sim")
 
@@ -235,6 +237,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp.add_argument("--transport", choices=("auto", "native", "exec"), default="auto")
     p_cmp.add_argument("--max-spend-usd", type=float, default=0.10)
     p_cmp.add_argument("--min-improvement-pct", type=float, default=0.0)
+    p_cmp.add_argument("--security-gate", action=argparse.BooleanOptionalAction, default=True, help="Run hard security/isolation qualification gate (default: on)")
     p_cmp.add_argument("--local-sim", action="store_true")
     p_cmp.set_defaults(func=cmd_compare)
 
