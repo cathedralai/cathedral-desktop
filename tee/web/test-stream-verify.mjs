@@ -389,5 +389,96 @@ check('failed verification skips both checkAttestation and ticket before message
     JSON.stringify({ err, tCalls, liveSent: h.sent.length, closeCount: h.getCloseCount() }));
 }
 
+// Queued abort before deferred callback entry: abort scheduled on microtask before fn runs -> 0 invocations!
+{
+  const ac = new AbortController();
+  let attCalls = 0, tCalls = 0;
+  const h = makeHookPipe();
+  let err = null;
+  try {
+    await SealedStream.open({
+      pipe: h.pipe, target: 'vnc', signal: ac.signal,
+      onstatus: (m) => {
+        // Schedule abort after runWithAbort has queued its microtask continuation (via Promise.resolve().then)
+        if (m === 'checking attestation') queueMicrotask(() => ac.abort(new Error('queued-before-entry')));
+      },
+      verify: { certs, allowedMeasurements: [measurement], checkAttestation: async () => { attCalls++; } },
+      ticket: async () => { tCalls++; return 'never'; },
+    });
+  } catch (e) { err = e.message; }
+  await new Promise((r2) => setTimeout(r2, 20));
+  check('abort firing while hook dispatch is queued prevents hook entry, closes once, and sends no extra frames',
+    /queued-before-entry/.test(err || '') && attCalls === 0 && tCalls === 0 && h.sent.length === 1 && h.getCloseCount() === 1,
+    JSON.stringify({ err, attCalls, tCalls, liveSent: h.sent.length, closeCount: h.getCloseCount() }));
+}
+
+// Helper for full Noise_NK responder handshakes (B2 & B3 finalization tests)
+async function makeResponderPipe() {
+  const staticPair = await subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']);
+  const testPub = new Uint8Array(await subtle.exportKey('raw', staticPair.publicKey));
+  let sentCount = 0, closeCount = 0;
+  const pipe = {
+    onbytes: null, onclose: null, ready: Promise.resolve(),
+    close() { closeCount++; this.onclose?.(); },
+    send(b) {
+      sentCount++;
+      if (sentCount === 1) queueMicrotask(() => this.onbytes?.(frame({ static: enc(testPub) })));
+      else if (sentCount === 2) {
+        noiseResponderHandle(staticPair, testPub, null, b, { ok: true })
+          .then(({ msg2Frame }) => this.onbytes?.(msg2Frame))
+          .catch(() => this.close());
+      }
+    },
+  };
+  return { pipe, getCloseCount: () => closeCount };
+}
+
+// B2: Throwing from final onstatus("open vnc") rejects open(), closes pipe once, and detaches pipe handlers.
+{
+  const h = await makeResponderPipe();
+  let err = null;
+  try {
+    await SealedStream.open({
+      pipe: h.pipe, target: 'vnc', verify: { allowDev: true },
+      onstatus: (m) => { if (m === 'open vnc') throw new Error('status-boom'); },
+    });
+  } catch (e) { err = e.message; }
+  check('throwing in final open status callback rejects open, closes pipe once, and detaches handlers',
+    /status-boom/.test(err || '') && h.getCloseCount() === 1 && h.pipe.onbytes === null && h.pipe.onclose === null,
+    JSON.stringify({ err, closeCount: h.getCloseCount(), onbytes: h.pipe.onbytes, onclose: h.pipe.onclose }));
+}
+
+// B3a: Aborting inside final onstatus("open vnc") rejects open() and closes pipe once.
+{
+  const ac = new AbortController();
+  const h = await makeResponderPipe();
+  let err = null;
+  try {
+    await SealedStream.open({
+      pipe: h.pipe, target: 'vnc', signal: ac.signal, verify: { allowDev: true },
+      onstatus: (m) => { if (m === 'open vnc') ac.abort(new Error('abort-in-final-status')); },
+    });
+  } catch (e) { err = e.message; }
+  check('aborting in final open status callback rejects open and closes pipe once',
+    /abort-in-final-status/.test(err || '') && h.getCloseCount() === 1 && h.pipe.onbytes === null && h.pipe.onclose === null,
+    JSON.stringify({ err, closeCount: h.getCloseCount() }));
+}
+
+// B3b: Aborting AFTER open() resolves leaves the established stream open and unaffected.
+{
+  const ac = new AbortController();
+  const h = await makeResponderPipe();
+  const stream = await SealedStream.open({
+    pipe: h.pipe, target: 'vnc', signal: ac.signal, verify: { allowDev: true },
+  });
+  ac.abort(new Error('post-open-abort'));
+  await new Promise((r2) => setTimeout(r2, 10));
+  const stillLive = !stream.closed && h.getCloseCount() === 0;
+  stream.close();
+  check('aborting after open() resolves leaves established stream unaffected',
+    stillLive && h.getCloseCount() === 1,
+    JSON.stringify({ stillLive, closeCount: h.getCloseCount() }));
+}
+
 console.log(failures ? `${failures} failure(s)` : 'all checks passed');
 process.exit(failures ? 1 : 0);

@@ -191,7 +191,12 @@ export class SealedStream {
           reject(abortErr());
         };
         signal.addEventListener('abort', onStop, { once: true });
-        Promise.resolve().then(fn).then(
+        Promise.resolve()
+          .then(() => {
+            if (signal.aborted) throw abortErr();
+            return fn();
+          })
+          .then(
           (v) => {
             signal.removeEventListener('abort', onStop);
             if (!settled) { settled = true; resolve(v); }
@@ -236,7 +241,7 @@ export class SealedStream {
           else if (att.certs?.[k]) certs[k] = b64u.dec(att.certs[k]);
         }
         if (!certs.vcek && verify.fetchVcek) {
-          const fetched = await runWithAbort(() => verify.fetchVcek(kdsVcekUrl(rep, verify.product)));
+          const fetched = await runWithAbort(() => verify.fetchVcek(kdsVcekUrl(rep, verify.product), { signal: signal || null }));
           checkAborted();
           if (fetched) certs.vcek = new Uint8Array(fetched);
         }
@@ -302,12 +307,13 @@ export class SealedStream {
       if (!ready.ok) throw new Error(`box refused: ${ready.error}`);
       const { send, recv } = await hs.split();
       checkAborted();
-      // Finalize ownership transfer before announcing open: signal governs open() only.
+      s.send_ = send; s.recv_ = recv; s.target = target;
+      onstatus(`open ${target}`);
+      checkAborted();
+      // Ownership transfers atomically only after the final status callback returns and signal is still live.
       signal?.removeEventListener('abort', onAbort);
       opened = true;
-      s.send_ = send; s.recv_ = recv; s.target = target;
       s.loop();
-      onstatus(`open ${target}`);
       return s;
     } finally {
       signal?.removeEventListener('abort', onAbort);
