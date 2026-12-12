@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 """Command 2 of the miner -> Cathedral desktop promotion loop.
 
-Safe-by-default promotion of a benchmark-verified desktop PR/digest:
-  - Dry-run by default (pass --execute to actually run gh merge / publish / pin update).
+Safe-by-default promotion helper for a benchmark-verified desktop digest:
+  - Never merges PRs (merging stays strictly in the PASS-at-head review/release flow).
+  - Dry-run by default (pass --execute to apply --target escape pin changes).
   - Refuses promotion unless the candidate benchmark JSON passed the hard safety gate
-    AND beat the saved baseline (unless --force is passed explicitly).
-  - Protects prod customer pins (yuBot, Reliquary, Const) by requiring --confirm-prod
-    when --target prod is chosen.
-  - Saves the previous digest into evidence/benchmarks/rollback.json for 1-command rollback.
+    AND beat the saved baseline (unless --force is passed explicitly for --target escape).
+  - Production (--target prod) is ALWAYS print-only: it outputs a release handoff plan
+    for Mr Spock's release window and refuses --force or direct mutation of prod env vars.
+  - Saves the previous digest into evidence/benchmarks/rollback.json for 1-command escape rollback.
 
 Usage:
-  # Dry-run promotion of PR #142 to Escape Room canary:
+  # Dry-run promotion of PR #142's digest to Escape Room canary:
   python3 scripts/desktop_promote.py --pr 142 --target escape --digest ghcr.io/cathedralai/cathedral-desktop@sha256:...
 
-  # Execute promotion to Escape Room canary:
+  # Apply promotion to Escape Room canary (after PR is merged & digest published):
   python3 scripts/desktop_promote.py --pr 142 --target escape --digest ghcr.io/cathedralai/cathedral-desktop@sha256:... --execute
+
+  # Print production release handoff plan for Mr Spock (always print-only):
+  python3 scripts/desktop_promote.py --pr 142 --target prod --digest ghcr.io/cathedralai/cathedral-desktop@sha256:...
 
   # Roll back Escape Room canary to previous digest:
   python3 scripts/desktop_promote.py --rollback --target escape --execute
@@ -40,10 +44,10 @@ TARGET_ENV_VARS: dict[str, str] = {
     "prod": "CATHEDRAL_DESKTOP_IMAGE",
 }
 
-PROD_PROTECTED_NOTICE = (
-    "WARNING: --target prod updates CATHEDRAL_DESKTOP_IMAGE. "
-    "Customer pins (yuBot 919e2b5b, Reliquary, Const, CATHEDRAL_DESKTOP_POOL_START_PIN=5807abd7) "
-    "must be verified on --target escape first. Pass --confirm-prod to proceed."
+PROD_HANDOFF_NOTICE = (
+    "NOTE: --target prod is print-only. Production config changes (CATHEDRAL_DESKTOP_IMAGE) "
+    "are applied by Mr Spock in a named release window after Escape canary verification "
+    "(protecting customer pins: yuBot 919e2b5b, Reliquary, Const, CATHEDRAL_DESKTOP_POOL_START_PIN=5807abd7)."
 )
 
 
@@ -77,7 +81,7 @@ def verify_candidate_report(report_path: Path, *, allow_force: bool = False) -> 
         delta = comp.get("score_delta_pct")
         raise RuntimeError(
             f"Refusing promotion: candidate did not beat baseline (score delta: {delta}%). "
-            "Pass --force to override."
+            "Pass --force to override on --target escape."
         )
     return data
 
@@ -104,16 +108,13 @@ def save_rollback(rollback_path: Path, *, target: str, previous_digest: str | No
 
 def build_promotion_plan(
     *,
-    pr: int | None,
     digest: str,
     target: str,
     publish_target: str | None = None,
-    merge_pr: bool = True,
 ) -> list[list[str]]:
+    """Build post-merge promotion commands. Never includes PR merge (handled by review/release flow)."""
     env_var = TARGET_ENV_VARS[target]
     cmds: list[list[str]] = []
-    if pr is not None and merge_pr:
-        cmds.append(["gh", "pr", "merge", str(pr), "--repo", "cathedralai/cathedral-desktop", "--squash"])
     if publish_target:
         cmds.append([
             "gh", "workflow", "run", "publish-image.yml",
@@ -125,42 +126,52 @@ def build_promotion_plan(
     return cmds
 
 
-def _run_commands(cmds: list[list[str]], *, execute: bool) -> int:
-    mode = "EXECUTING" if execute else "DRY-RUN"
+def _run_commands(cmds: list[list[str]], *, execute: bool, print_only_reason: str | None = None) -> int:
+    effective_execute = execute and print_only_reason is None
+    mode = "EXECUTING" if effective_execute else ("RELEASE-HANDOFF (PRINT-ONLY)" if print_only_reason else "DRY-RUN")
+    if print_only_reason:
+        print(f"\n{print_only_reason}")
     print(f"\n[{mode}] Promotion plan ({len(cmds)} step(s)):")
     for idx, cmd in enumerate(cmds, start=1):
         print(f"  {idx}. {' '.join(cmd)}")
-        if execute:
+        if effective_execute:
             proc = subprocess.run(cmd, check=False)
             if proc.returncode != 0:
                 print(f"ERROR: step {idx} exited with code {proc.returncode}", file=sys.stderr)
                 return int(proc.returncode)
-    if not execute:
-        print("\nRe-run with --execute to apply these steps.")
+    if not effective_execute and not print_only_reason:
+        print("\nRe-run with --execute to apply these steps to Escape canary.")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Safely promote a benchmarked desktop PR/digest to Escape canary or prod.")
+    ap = argparse.ArgumentParser(
+        description="Safely promote a merged, benchmarked desktop digest to Escape canary or print a prod release handoff plan."
+    )
     ap.add_argument("--bench-dir", default=str(DEFAULT_BENCH_DIR))
     ap.add_argument("--target", choices=tuple(TARGET_ENV_VARS.keys()), default="escape")
-    ap.add_argument("--pr", type=int, default=None, help="GitHub PR number in cathedralai/cathedral-desktop")
+    ap.add_argument("--pr", type=int, default=None, help="PR number used to locate candidates/pr-<N>.json (never auto-merged)")
     ap.add_argument("--digest", default=None, help="Immutable image digest (ghcr.io/cathedralai/cathedral-desktop@sha256:...)")
     ap.add_argument("--previous-digest", default=None, help="Current digest to record for 1-command rollback")
     ap.add_argument("--report", default=None, help="Override path to candidate benchmark JSON")
-    ap.add_argument("--publish-target", choices=("desktop", "pool", "pool-sway"), default=None, help="Optional publish-image.yml workflow trigger after merge")
-    ap.add_argument("--no-merge", action="store_true", help="Skip `gh pr merge` (e.g. PR already merged)")
+    ap.add_argument("--publish-target", choices=("desktop", "pool", "pool-sway"), default=None, help="Optional publish-image.yml workflow trigger from main")
     ap.add_argument("--rollback", action="store_true", help="Roll back target to previous_digest from rollback.json")
-    ap.add_argument("--force", action="store_true", help="Bypass benchmark improvement check")
-    ap.add_argument("--confirm-prod", action="store_true", help="Required acknowledgement when --target prod")
-    ap.add_argument("--execute", action="store_true", help="Run commands instead of dry-run")
+    ap.add_argument("--force", action="store_true", help="Bypass benchmark improvement check (--target escape only; refused on prod)")
+    ap.add_argument("--execute", action="store_true", help="Apply steps for --target escape (--target prod is always print-only)")
     args = ap.parse_args(argv)
 
     bench_dir = Path(args.bench_dir)
     rollback_path = bench_dir / "rollback.json"
 
-    if args.target == "prod" and not args.confirm_prod:
-        print(PROD_PROTECTED_NOTICE, file=sys.stderr)
+    if args.target == "prod" and args.force:
+        print("ERROR: --force cannot be combined with --target prod.", file=sys.stderr)
+        return 2
+
+    if args.target == "prod" and args.execute:
+        print(
+            "ERROR: --execute is refused for --target prod. Re-run without --execute to print the release handoff plan for Mr Spock.",
+            file=sys.stderr,
+        )
         return 2
 
     if args.rollback:
@@ -175,7 +186,11 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         prev = validate_digest_ref(prev)
         cmds = [["railway", "variables", "--set", f"{TARGET_ENV_VARS[args.target]}={prev}"]]
-        return _run_commands(cmds, execute=args.execute)
+        return _run_commands(
+            cmds,
+            execute=args.execute,
+            print_only_reason=PROD_HANDOFF_NOTICE if args.target == "prod" else None,
+        )
 
     if not args.digest:
         print("ERROR: --digest ghcr.io/cathedralai/cathedral-desktop@sha256:<64 hex> is required.", file=sys.stderr)
@@ -204,14 +219,16 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     cmds = build_promotion_plan(
-        pr=args.pr,
         digest=digest,
         target=args.target,
         publish_target=args.publish_target,
-        merge_pr=not args.no_merge,
     )
-    rc = _run_commands(cmds, execute=args.execute)
-    if rc == 0 and args.execute:
+    rc = _run_commands(
+        cmds,
+        execute=args.execute,
+        print_only_reason=PROD_HANDOFF_NOTICE if args.target == "prod" else None,
+    )
+    if rc == 0 and args.execute and args.target != "prod":
         save_rollback(
             rollback_path,
             target=args.target,
@@ -220,7 +237,7 @@ def main(argv: list[str] | None = None) -> int:
             pr=args.pr,
         )
         print(f"\nSaved rollback record to {rollback_path}.")
-        print(f"Record new prod baseline next: python3 scripts/desktop_bench.py baseline --label post-pr-{args.pr or 'promote'}")
+        print(f"Record new baseline next: python3 scripts/desktop_bench.py baseline --label post-pr-{args.pr or 'promote'}")
     return rc
 
 

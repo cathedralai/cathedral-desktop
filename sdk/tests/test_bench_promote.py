@@ -109,11 +109,19 @@ class TestBenchAndPromote(unittest.TestCase):
             ])
             self.assertEqual(rc_bad_tag, 2)
 
-            # Prod without --confirm-prod rejected
-            rc_prod_no_confirm = desktop_promote.main([
-                "--bench-dir", tmp, "--pr", "142", "--target", "prod", "--digest", SAMPLE_DIGEST,
+            # Prod refuses --execute and --force (release handoff is print-only for Mr Spock)
+            rc_prod_exec = desktop_promote.main([
+                "--bench-dir", tmp, "--pr", "142", "--target", "prod", "--digest", SAMPLE_DIGEST, "--execute",
             ])
-            self.assertEqual(rc_prod_no_confirm, 2)
+            self.assertEqual(rc_prod_exec, 2)
+            rc_prod_force = desktop_promote.main([
+                "--bench-dir", tmp, "--pr", "142", "--target", "prod", "--digest", SAMPLE_DIGEST, "--force",
+            ])
+            self.assertEqual(rc_prod_force, 2)
+
+            # Plan never includes `gh pr merge` (merging stays in the review/release flow)
+            plan = desktop_promote.build_promotion_plan(digest=SAMPLE_DIGEST, target="escape")
+            self.assertFalse(any("merge" in cmd for cmd in plan))
 
             # Escape dry-run succeeds cleanly
             rc_escape_dry = desktop_promote.main([
@@ -121,11 +129,11 @@ class TestBenchAndPromote(unittest.TestCase):
             ])
             self.assertEqual(rc_escape_dry, 0)
 
-            # Prod with --confirm-prod dry-run succeeds
-            rc_prod_dry = desktop_promote.main([
-                "--bench-dir", tmp, "--pr", "142", "--target", "prod", "--digest", SAMPLE_DIGEST, "--confirm-prod",
+            # Prod print-only handoff plan succeeds without --execute
+            rc_prod_handoff = desktop_promote.main([
+                "--bench-dir", tmp, "--pr", "142", "--target", "prod", "--digest", SAMPLE_DIGEST,
             ])
-            self.assertEqual(rc_prod_dry, 0)
+            self.assertEqual(rc_prod_handoff, 0)
 
             # Rollback dry-run reads previous_digest
             desktop_promote.save_rollback(
