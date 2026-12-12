@@ -122,7 +122,7 @@ class Handshake {
 
 /** Length-prefixed frame reader over an arbitrary byte stream. */
 class Frames {
-  constructor() { this.buf = new Uint8Array(0); this.waiters = []; this.queue = []; this.closed = false; }
+  constructor(onFail = null) { this.buf = new Uint8Array(0); this.waiters = []; this.queue = []; this.closed = false; this.onFail = onFail; }
   push(bytes) {
     this.buf = cat(this.buf, bytes);
     for (;;) {
@@ -136,7 +136,7 @@ class Frames {
       if (w) w.resolve(frame); else this.queue.push(frame);
     }
   }
-  fail(err) { this.closed = true; this.err = err; for (const w of this.waiters.splice(0)) w.reject(err); }
+  fail(err) { if (this.closed) return; this.closed = true; this.err = err; this.onFail?.(err); for (const w of this.waiters.splice(0)) w.reject(err); }
   next() {
     if (this.queue.length) return Promise.resolve(this.queue.shift());
     if (this.closed) return Promise.reject(this.err || new Error('closed'));
@@ -147,55 +147,249 @@ const frame = (b) => { const h = new Uint8Array(4); new DataView(h.buffer).setUi
 
 export class SealedStream {
   /**
-   * verify: { certs: {ark, ask, vcek?}, allowedMeasurements: [], allowAnyMeasurement?: false, minTcb?: {bl, tee, snp, ucode}, product, fetchVcek?: async (url) => Uint8Array, allowDev?: false }
-   * The box's static key must be bound as sha256(static) in REPORT_DATA[32:64]; REPORT_DATA[0:32] is the
-   * TLS SPKI hash from AB#361 (checked only if verify.tlsSpki is given).
+   * verify: { certs: {ark, ask, vcek?}, allowedMeasurements: [], allowAnyMeasurement?: false, minTcb?: {bl, tee, snp, ucode}, product, fetchVcek?: async (url) => Uint8Array, allowDev?: false,
+   *           checkAttestation?: async ({ staticKey, box, binding, bindingText, report, certs, attestation, signal }) => void }
+   * checkAttestation runs after every check above passed and before NK message 1; it throws to refuse the box
+   * (a caller's own second verifier, or a check of a key the binding names beside sealed_stream).
+   * ticket: a string, or async ({ box, staticKey, binding, attestation, signal }) => string, called after the box is
+   * verified, so a ticket or grant that names the box's per-boot key (`box`, standard base64 as the binding
+   * spells it) can be minted for the key the report vouches for. Only the initial unauthenticated HELLO
+   * precedes verification; neither NK message 1 nor any ticket/grant reaches the box before both hooks return.
+   * signal: optional AbortSignal governing the opening handshake only (detached once open() settles); aborting
+   * closes the pipe once and prevents subsequent hook invocation, NK message 1 transmission, or resolving open().
+   * The box's static key and optional TLS SPKI hash are bound via REPORT_DATA = sha256(canonical(binding)) || zeros.
    */
-  static async open({ pipe, target, ticket = '', verify, onstatus = () => {} }) {
-    const frames = new Frames();
-    pipe.onbytes = (b) => frames.push(b);
-    pipe.onclose = () => frames.fail(new Error('pipe closed'));
-    const s = new SealedStream(pipe, frames);
-    onstatus('hello');
-    pipe.send(frame(te.encode(JSON.stringify({ v: 1 }))));
-    const att = JSON.parse(td.decode(await frames.next()));
-    if (att.error) throw new Error(`box: ${att.error}`);
-    const rs = b64u.dec(att.static);
-    const report = att.report ? b64u.dec(att.report) : null;
-    if (!report) {
-      if (!verify?.allowDev) throw new Error('box presented no attestation report');
-      s.attestation = { ok: false, dev: true };
-      onstatus('dev box, no attestation');
-    } else {
-      onstatus('verifying report');
-      const rep = parseReport(report);
-      const certs = { ...(verify.certs || {}) };
-      for (const k of ['vcek', 'ask', 'ark']) if (!certs[k] && att.certs?.[k]) certs[k] = b64u.dec(att.certs[k]);
-      if (!certs.vcek && verify.fetchVcek) certs.vcek = await verify.fetchVcek(kdsVcekUrl(rep, verify.product));
-      // REPORT_DATA = sha256(canonical(binding)) || zeros; the binding names the stream key and the TLS key.
-      if (typeof att.binding !== 'string') throw new Error('box presented no key binding');
-      const bindingBytes = te.encode(att.binding);
-      let bound;
-      try { bound = JSON.parse(att.binding); } catch { throw new Error('binding is not JSON'); }
-      const named = bound?.sealed_stream;
-      if (named?.schema !== 'sealed-stream/v1' || typeof named.x25519_public_b64 !== 'string') throw new Error('binding has no sealed_stream key');
-      if (!equal(Uint8Array.from(atob(named.x25519_public_b64), (c) => c.charCodeAt(0)), rs)) throw new Error('binding names a different stream key than the box presented');
-      if (verify.tlsSpki && bound.tls_spki_sha256 !== hex(await sha256(verify.tlsSpki))) throw new Error('binding names a different TLS key');
-      const binding = { first: await sha256(bindingBytes), second: null };
-      s.attestation = await verifySnp({ report, certs, product: verify.product, binding, allowedMeasurements: verify.allowedMeasurements || [], allowAnyMeasurement: verify.allowAnyMeasurement === true, minTcb: verify.minTcb });
-      s.attestation.binding = bound;
-      onstatus(`attested ${s.attestation.measurement.slice(0, 12)}${s.attestation.testMode ? ' (any build accepted)' : ''}`);
+  static async open({ pipe, target, ticket = '', verify, signal, onstatus = () => {} }) {
+    const privateAbort = new AbortController();
+    const privateSignal = privateAbort.signal;
+    // Msg2-only abort controller: aborts on caller signal or fatal framing errors, NOT ordinary peer close,
+    // so an authenticated guest refusal in msg 2 is preserved even if the peer closes immediately after sending it.
+    const msg2Abort = new AbortController();
+    const msg2Signal = msg2Abort.signal;
+    const hookAbort = new AbortController();
+    const hookSignal = hookAbort.signal;
+    let externalWatch = null;
+    let transportClosed = false;
+    let handlersDetached = false;
+    let closeRequested = false;
+    let opened = false;
+    const toErr = (r, fallback) => {
+      try {
+        if (r instanceof Error) return r;
+        if (typeof r === 'string' && r) return new Error(r);
+      } catch {}
+      return new Error(fallback);
+    };
+    const copyBytes = (v) => {
+      const u = v instanceof Uint8Array ? v : new Uint8Array(v);
+      const out = new Uint8Array(u.byteLength);
+      out.set(u);
+      return out;
+    };
+    const abortErr = () => toErr(privateSignal.reason, 'aborted');
+    const detachHandlers = () => {
+      if (handlersDetached) return;
+      handlersDetached = true;
+      pipe.onbytes = null;
+      pipe.onclose = null;
+    };
+    const cleanupFailedOpen = () => {
+      detachHandlers();
+      if (!transportClosed && !closeRequested) {
+        closeRequested = true;
+        try { pipe.close(); } catch {}
+      }
+    };
+    let frames = null;
+    const terminateOpen = (err, { fromTransport = false } = {}) => {
+      if (fromTransport) transportClosed = true;
+      const reason = toErr(err, fromTransport ? 'pipe closed' : 'aborted');
+      if (!privateSignal.aborted) privateAbort.abort(reason);
+      if (!fromTransport && !msg2Signal.aborted) msg2Abort.abort(reason);
+      if (!hookSignal.aborted) hookAbort.abort(reason);
+      frames?.fail(reason);
+      cleanupFailedOpen();
+    };
+    frames = new Frames((err) => {
+      if (!opened && !privateSignal.aborted) terminateOpen(err);
+    });
+    const checkOpenAlive = () => {
+      if (signal?.aborted && !privateSignal.aborted) terminateOpen(toErr(signal.reason, 'aborted'));
+      if (frames.closed && !privateSignal.aborted) terminateOpen(frames.err || new Error('frame error'));
+      if (!privateSignal.aborted) return;
+      const e = abortErr();
+      frames.fail(e);
+      cleanupFailedOpen();
+      throw e;
+    };
+    // Unified bounded opening-scoped runner: terminates immediately on caller signal, transport closure,
+    // or fatal framing error; rechecks checkOpenAlive() inside the queued continuation and absorbs late rejections.
+    const runWithSignal = (sig, checkFn, fn) => {
+      checkFn();
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        const onStop = () => {
+          if (settled) return;
+          settled = true;
+          reject(toErr(sig.reason, 'aborted'));
+        };
+        sig.addEventListener('abort', onStop, { once: true });
+        Promise.resolve()
+          .then(() => {
+            checkFn();
+            return fn();
+          })
+          .then(
+            (v) => {
+              sig.removeEventListener('abort', onStop);
+              if (!settled) { settled = true; resolve(v); }
+            },
+            (e) => {
+              sig.removeEventListener('abort', onStop);
+              if (!settled) { settled = true; reject(e); }
+            },
+          );
+      });
+    };
+    const runWithOpenAbort = (fn) => runWithSignal(privateSignal, checkOpenAlive, fn);
+    const checkMsg2Alive = () => {
+      if (signal?.aborted && !privateSignal.aborted) terminateOpen(toErr(signal.reason, 'aborted'));
+      if (msg2Signal.aborted) {
+        const e = toErr(msg2Signal.reason, 'aborted');
+        frames.fail(e);
+        cleanupFailedOpen();
+        throw e;
+      }
+    };
+    const onExternalAbort = () => terminateOpen(toErr(signal?.reason, 'aborted'));
+    try {
+      if (signal) {
+        if (typeof AbortSignal?.any !== 'function') {
+          throw new Error('AbortSignal.any is required when signal is provided');
+        }
+        externalWatch = AbortSignal.any([signal]);
+        if (signal.aborted || externalWatch.aborted) {
+          const e = toErr(signal.reason ?? externalWatch.reason, 'aborted');
+          terminateOpen(e);
+          throw e;
+        }
+        externalWatch.addEventListener('abort', onExternalAbort, { once: true });
+      }
+      pipe.onbytes = (b) => frames.push(b);
+      pipe.onclose = () => terminateOpen(new Error('pipe closed'), { fromTransport: true });
+      const s = new SealedStream(pipe, frames);
+      onstatus('hello');
+      checkOpenAlive();
+      pipe.send(frame(te.encode(JSON.stringify({ v: 1 }))));
+      const att = JSON.parse(td.decode(await frames.next()));
+      // Only stop here if the caller explicitly cancelled; do not let an immediate peer close
+      // mask an already-delivered invalid/unattested ATTEST frame as a retryable pipe close.
+      if (signal?.aborted) checkOpenAlive();
+      if (att.error) throw new Error(`box: ${att.error}`);
+      const rs = b64u.dec(att.static);
+      const report = att.report ? b64u.dec(att.report) : null;
+      if (!report) {
+        if (!verify?.allowDev) throw new Error('box presented no attestation report');
+        s.attestation = { ok: false, dev: true };
+        onstatus('dev box, no attestation');
+        checkOpenAlive();
+      } else {
+        onstatus('verifying report');
+        const rep = parseReport(report);
+        // Validate local binding fields BEFORE any network fetch so malformed bindings always fail locally.
+        if (typeof att.binding !== 'string') throw new Error('box presented no key binding');
+        const bindingBytes = te.encode(att.binding);
+        let bound;
+        try { bound = JSON.parse(att.binding); } catch { throw new Error('binding is not JSON'); }
+        const named = bound?.sealed_stream;
+        if (named?.schema !== 'sealed-stream/v1' || typeof named.x25519_public_b64 !== 'string') throw new Error('binding has no sealed_stream key');
+        if (!equal(Uint8Array.from(atob(named.x25519_public_b64), (c) => c.charCodeAt(0)), rs)) throw new Error('binding names a different stream key than the box presented');
+        if (verify.tlsSpki && bound.tls_spki_sha256 !== hex(await runWithOpenAbort(() => sha256(verify.tlsSpki)))) throw new Error('binding names a different TLS key');
+        const certs = {};
+        for (const k of ['vcek', 'ask', 'ark']) {
+          if (verify.certs?.[k]) certs[k] = copyBytes(verify.certs[k]);
+          else if (att.certs?.[k]) certs[k] = b64u.dec(att.certs[k]);
+        }
+        if (!certs.vcek && verify.fetchVcek) {
+          const fetched = await runWithOpenAbort(() => verify.fetchVcek(kdsVcekUrl(rep, verify.product), { signal: hookSignal }));
+          checkOpenAlive();
+          if (fetched) certs.vcek = copyBytes(fetched);
+        }
+        if (signal?.aborted) checkOpenAlive();
+        const binding = { first: await runWithOpenAbort(() => sha256(bindingBytes)), second: null };
+        s.certs = certs;
+        s.attestation = await runWithOpenAbort(() => verifySnp({ report, certs, product: verify.product, binding, allowedMeasurements: verify.allowedMeasurements || [], allowAnyMeasurement: verify.allowAnyMeasurement === true, minTcb: verify.minTcb }));
+        s.attestation.binding = bound;
+        checkOpenAlive();
+        onstatus(`attested ${s.attestation.measurement.slice(0, 12)}${s.attestation.testMode ? ' (any build accepted)' : ''}`);
+        checkOpenAlive();
+      }
+      // Snapshot verified inputs and derive the handshake prologue before running caller hooks,
+      // passing independent copies so callback mutation cannot alter handshake or stored state.
+      const verifiedRs = copyBytes(rs);
+      const verifiedReport = report ? copyBytes(report) : null;
+      const prologue = cat(te.encode(PROLOGUE), await runWithOpenAbort(() => sha256(verifiedReport || new Uint8Array(0))));
+      const box = s.attestation.binding?.sealed_stream?.x25519_public_b64 || btoa(String.fromCharCode(...verifiedRs));
+      const snapBinding = () => (s.attestation.binding ? structuredClone(s.attestation.binding) : null);
+      const snapCerts = () => (s.certs ? structuredClone(s.certs) : null);
+      const snapAttestation = () => structuredClone(s.attestation);
+      if (verify?.checkAttestation) {
+        checkOpenAlive();
+        onstatus('checking attestation');
+        await runWithOpenAbort(() => verify.checkAttestation({
+          staticKey: copyBytes(verifiedRs),
+          box,
+          binding: snapBinding(),
+          bindingText: typeof att.binding === 'string' ? att.binding : null,
+          report: verifiedReport ? copyBytes(verifiedReport) : null,
+          certs: snapCerts(),
+          attestation: snapAttestation(),
+          signal: hookSignal,
+        }));
+        checkOpenAlive();
+      }
+      const ticketText = typeof ticket === 'function'
+        ? await runWithOpenAbort(() => ticket({
+            box,
+            staticKey: copyBytes(verifiedRs),
+            binding: snapBinding(),
+            attestation: snapAttestation(),
+            signal: hookSignal,
+          }))
+        : ticket;
+      checkOpenAlive();
+      if (typeof ticketText !== 'string') throw new Error('ticket must be a string');
+      const hs = await runWithOpenAbort(() => Handshake.create(prologue, verifiedRs));
+      const msg1 = await runWithOpenAbort(() => hs.writeMessage1(te.encode(JSON.stringify({ target, ticket: ticketText }))));
+      checkOpenAlive();
+      pipe.send(frame(msg1));
+      const msg2 = await frames.next();
+      checkMsg2Alive();
+      const readyBytes = await runWithSignal(msg2Signal, checkMsg2Alive, () => hs.readMessage2(msg2));
+      // Preserve an authenticated guest refusal even if the peer closes the socket immediately after msg 2.
+      checkMsg2Alive();
+      const ready = JSON.parse(td.decode(readyBytes));
+      if (!ready.ok) throw new Error(`box refused: ${ready.error}`);
+      checkOpenAlive();
+      const { send, recv } = await runWithOpenAbort(() => hs.split());
+      checkOpenAlive();
+      s.send_ = send; s.recv_ = recv; s.target = target;
+      onstatus(`open ${target}`);
+      checkOpenAlive();
+      // Transfer ownership atomically to the returned stream: opening-scoped signal and onclose terminate here.
+      externalWatch?.removeEventListener('abort', onExternalAbort);
+      frames.onFail = null;
+      pipe.onclose = () => frames.fail(new Error(frames.buf.length > 0 ? 'truncated frame' : 'pipe closed'));
+      opened = true;
+      s.loop();
+      return s;
+    } finally {
+      externalWatch?.removeEventListener('abort', onExternalAbort);
+      if (!opened) {
+        frames.fail(new Error('open failed'));
+        cleanupFailedOpen();
+      }
     }
-    const prologue = cat(te.encode(PROLOGUE), await sha256(report || new Uint8Array(0)));
-    const hs = await Handshake.create(prologue, rs);
-    pipe.send(frame(await hs.writeMessage1(te.encode(JSON.stringify({ target, ticket })))));
-    const ready = JSON.parse(td.decode(await hs.readMessage2(await frames.next())));
-    if (!ready.ok) throw new Error(`box refused: ${ready.error}`);
-    const { send, recv } = await hs.split();
-    s.send_ = send; s.recv_ = recv; s.target = target;
-    onstatus(`open ${target}`);
-    s.loop();
-    return s;
   }
   constructor(pipe, frames) { this.pipe = pipe; this.frames = frames; this.onmessage = null; this.onclose = null; this.closed = false; this.sending = Promise.resolve(); this.pending = null; }
   async loop() {
