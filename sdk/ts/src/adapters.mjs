@@ -145,6 +145,32 @@ function formatAdapterError(err) {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** A desktop batch failed. `sent` counts actions per call that went out in earlier batches. */
+class SendFailed extends Error {
+  /**
+   * @param {unknown} cause
+   * @param {Map<number, number>} sent
+   * @param {number[]} failed
+   */
+  constructor(cause, sent, failed) {
+    super(cause instanceof Error ? cause.message : String(cause));
+    this.cause = cause;
+    this.sent = new Map(sent);
+    this.failed = failed;
+  }
+}
+
+/**
+ * Add how far a split key repeat got, when some of it was sent before the failure.
+ * @param {string} text
+ * @param {number} sent
+ * @param {number} total
+ */
+function withSent(text, sent, total) {
+  if (!sent) return text;
+  return `${text}${text.endsWith(".") ? " " : ". "}${sent} of ${total} key presses were sent before the failure.`;
+}
+
 export class AnthropicComputerAdapter {
   /**
    * Drop-in adapter for Anthropic's computer tool.
@@ -350,23 +376,68 @@ export class AnthropicComputerAdapter {
   }
 
   /**
-   * Send actions in batches of at most 64. Only the last batch asks for a screenshot.
-   * @param {any[]} actions
+   * Pack whole calls into batches of at most 64 actions. A call is split only when it
+   * alone has more than 64 actions. Each batch lists { idx, part }: the call index and
+   * that call's actions in this batch.
+   * @param {any[][]} actionLists
+   * @returns {Array<Array<{ idx: number, part: any[] }>>}
+   */
+  _pack(actionLists) {
+    /** @type {Array<Array<{ idx: number, part: any[] }>>} */
+    const batches = [];
+    /** @type {Array<{ idx: number, part: any[] }>} */
+    let cur = [];
+    let used = 0;
+    actionLists.forEach((acts, idx) => {
+      if (acts.length > MAX_BATCH_ACTIONS) {
+        if (cur.length) batches.push(cur);
+        cur = [];
+        used = 0;
+        for (let s = 0; s < acts.length; s += MAX_BATCH_ACTIONS) {
+          batches.push([{ idx, part: acts.slice(s, s + MAX_BATCH_ACTIONS) }]);
+        }
+        return;
+      }
+      if (used + acts.length > MAX_BATCH_ACTIONS) {
+        batches.push(cur);
+        cur = [];
+        used = 0;
+      }
+      cur.push({ idx, part: acts });
+      used += acts.length;
+    });
+    if (cur.length) batches.push(cur);
+    return batches;
+  }
+
+  /**
+   * Send the calls' actions in batches. Only the last batch asks for a screenshot.
+   * Throws SendFailed when a batch fails. It says which calls had actions in the failed
+   * batch and how many actions of each call went out before it.
+   * @param {any[][]} actionLists
    * @param {boolean} includeScreenshot
    */
-  async _send(actions, includeScreenshot) {
+  async _send(actionLists, includeScreenshot) {
+    const batches = this._pack(actionLists);
+    /** @type {Map<number, number>} */
+    const sent = new Map();
     let res;
-    for (let start = 0; start < actions.length; start += MAX_BATCH_ACTIONS) {
-      const last = start + MAX_BATCH_ACTIONS >= actions.length;
-      res = await this.desktop.batch(actions.slice(start, start + MAX_BATCH_ACTIONS), {
-        coordinateSpace: this.displaySize,
-        includeScreenshot: includeScreenshot && last,
-        screenshotFormat: this.screenshotFormat,
-        screenshotQuality: this.screenshotQuality,
-        screenshotScale: this.screenshotScale,
-        settleMs: this.settleMs,
-      });
+    for (let k = 0; k < batches.length; k++) {
+      const batch = batches[k];
+      try {
+        res = await this.desktop.batch(batch.flatMap((b) => b.part), {
+          coordinateSpace: this.displaySize,
+          includeScreenshot: includeScreenshot && k === batches.length - 1,
+          screenshotFormat: this.screenshotFormat,
+          screenshotQuality: this.screenshotQuality,
+          screenshotScale: this.screenshotScale,
+          settleMs: this.settleMs,
+        });
+      } catch (err) {
+        throw new SendFailed(err, sent, batch.map((b) => b.idx));
+      }
       this._rememberCursor(res);
+      for (const b of batch) sent.set(b.idx, (sent.get(b.idx) ?? 0) + b.part.length);
     }
     return res;
   }
@@ -417,7 +488,16 @@ export class AnthropicComputerAdapter {
         return makeResult(call.id, call.toolset, [textBlock(await this._cursorText())]);
       }
 
-      const res = await this._send(plan.actions, includeScreenshot);
+      let res;
+      try {
+        res = await this._send([plan.actions], includeScreenshot);
+      } catch (err) {
+        if (err instanceof SendFailed) {
+          const text = withSent(formatAdapterError(err.cause), err.sent.get(0) ?? 0, plan.actions.length);
+          return errorResult(call.id, call.toolset, text);
+        }
+        throw err;
+      }
       /** @type {any[]} */
       const content = [];
       if (res.screenshot) {
@@ -489,13 +569,26 @@ export class AnthropicComputerAdapter {
       let res;
       try {
         // A drag with no start point begins at the cursor, which earlier calls may have moved.
-        const actions = group.flatMap((j) =>
+        const lists = group.map((j) =>
           calls[j].name === "left_click_drag" ? this._plan(calls[j].name, calls[j].inp).actions : plans[j].actions,
         );
-        res = await this._send(actions, true);
+        res = await this._send(lists, true);
       } catch (err) {
-        const msg = formatAdapterError(err);
-        for (const j of group) results.push(errorResult(calls[j].id, calls[j].toolset, msg));
+        const failure = err instanceof SendFailed ? err : new SendFailed(err, new Map(), group.map((_, p) => p));
+        const msg = formatAdapterError(failure.cause);
+        // Calls whose actions all went out in earlier batches succeeded. Calls in the
+        // failed batch get the error. Calls after it were never sent.
+        const firstFailed = Math.min(...failure.failed);
+        group.forEach((j, pos) => {
+          const c = calls[j];
+          if (pos < firstFailed) {
+            results.push(makeResult(c.id, c.toolset, [textBlock(plans[j].note ?? `ok (batched ${pos + 1}/${group.length})`)]));
+          } else if (failure.failed.includes(pos)) {
+            results.push(errorResult(c.id, c.toolset, withSent(msg, failure.sent.get(pos) ?? 0, plans[j].actions.length)));
+          } else {
+            results.push(errorResult(c.id, c.toolset, NOT_EXECUTED));
+          }
+        });
         break;
       }
 

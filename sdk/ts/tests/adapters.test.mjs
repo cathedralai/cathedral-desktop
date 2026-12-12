@@ -427,3 +427,103 @@ test("old versions keep their shape and their results have no toolset_name", asy
     assert.equal("toolset_name" in bad, false);
   }
 });
+
+// ---- progress of earlier batches when a later batch fails ----
+
+test("a later batch failure keeps calls that already ran", async () => {
+  const desk = fakeDesktop({ failOnBatch: 2 });
+  const results = await new AnthropicComputerAdapter(desk).handleTurn([
+    member("a", "key", { text: "Down", repeat: 64 }),
+    member("b", "type", { text: "hi" }),
+  ]);
+  assert.deepEqual(results.map((r) => r.tool_use_id), ["a", "b"]);
+  assert.ok(results.every((r) => r.toolset_name === "computer"));
+  assert.equal(results[0].is_error, undefined);
+  assert.equal(results[1].is_error, true);
+  assert.doesNotMatch(results[1].content[0].text, /sent before the failure/);
+  assert.deepEqual(desk.calls.map((c) => c.actions.length), [64, 1]);
+});
+
+test("calls sharing the failed batch get the error and the screenshot is Not executed", async () => {
+  const desk = fakeDesktop({ failOnBatch: 2 });
+  const results = await new AnthropicComputerAdapter(desk).handleTurn([
+    member("a", "key", { text: "Down", repeat: 64 }),
+    member("b", "type", { text: "hi" }),
+    member("c", "left_click", { coordinate: [5, 5] }),
+    member("d", "screenshot"),
+  ]);
+  assert.deepEqual(results.map((r) => r.tool_use_id), ["a", "b", "c", "d"]);
+  assert.ok(results.every((r) => r.toolset_name === "computer"));
+  assert.equal(results[0].is_error, undefined);
+  assert.equal(results[1].is_error, true);
+  assert.equal(results[2].is_error, true);
+  assert.doesNotMatch(results[1].content[0].text, /Not executed/);
+  assert.doesNotMatch(results[2].content[0].text, /Not executed/);
+  assert.equal(results[3].is_error, true);
+  assert.equal(results[3].content[0].text, "Not executed: an earlier computer action in this turn failed.");
+  assert.deepEqual(desk.calls.filter((c) => c.kind === "batch").map((c) => c.actions.length), [64, 2]);
+  assert.equal(desk.calls.some((c) => c.kind === "screenshot"), false);
+});
+
+test("a split key repeat that fails in its second batch says how far it got", async () => {
+  const turn = await new AnthropicComputerAdapter(fakeDesktop({ failOnBatch: 2 })).handleTurn([
+    member("a", "key", { text: "Down", repeat: 100 }),
+    member("b", "screenshot"),
+  ]);
+  assert.equal(turn[0].is_error, true);
+  assert.match(turn[0].content[0].text, /64 of 100 key presses were sent before the failure\./);
+  assert.match(turn[1].content[0].text, /^Not executed/);
+
+  const single = await new AnthropicComputerAdapter(fakeDesktop({ failOnBatch: 2 })).handle(
+    member("a", "key", { text: "Down", repeat: 100 }),
+  );
+  assert.equal(single.is_error, true);
+  assert.equal(single.toolset_name, "computer");
+  assert.match(single.content[0].text, /64 of 100 key presses were sent before the failure\.$/);
+});
+
+test("a first batch failure marks the later call Not executed", async () => {
+  const desk = fakeDesktop({ failOnBatch: 1 });
+  const results = await new AnthropicComputerAdapter(desk).handleTurn([
+    member("a", "key", { text: "Down", repeat: 100 }),
+    member("b", "type", { text: "hi" }),
+  ]);
+  assert.equal(results[0].is_error, true);
+  assert.doesNotMatch(results[0].content[0].text, /sent before the failure/);
+  assert.equal(results[1].content[0].text, "Not executed: an earlier computer action in this turn failed.");
+  assert.equal(desk.calls.length, 1);
+});
+
+test("normal turns still go out as one batch in every version", async () => {
+  for (const toolVersion of ["computer_toolset_20260801", "computer_20250124", "computer_20251124"]) {
+    const desk = fakeDesktop();
+    const adapter = new AnthropicComputerAdapter(desk, { toolVersion });
+    const toolset = toolVersion === "computer_toolset_20260801";
+    const turn = toolset
+      ? [member("a", "left_click", { coordinate: [1, 1] }), member("b", "key", { text: "Tab", repeat: 3 }), member("c", "type", { text: "x" })]
+      : [
+          { id: "a", name: "computer", input: { action: "left_click", coordinate: [1, 1] } },
+          { id: "b", name: "computer", input: { action: "key", text: "Tab" } },
+          { id: "c", name: "computer", input: { action: "type", text: "x" } },
+        ];
+    const results = await adapter.handleTurn(turn);
+    assert.equal(desk.calls.length, 1);
+    assert.equal(desk.calls[0].options.includeScreenshot, true);
+    assert.deepEqual(results.map((r) => r.tool_use_id), ["a", "b", "c"]);
+    assert.equal("toolset_name" in results[0], toolset);
+  }
+});
+
+test("old version batch failure has the same grouping and no toolset_name", async () => {
+  const adapter = new AnthropicComputerAdapter(fakeDesktop({ failOnBatch: 2 }), { toolVersion: "computer_20250124" });
+  const results = await adapter.handleTurn([
+    { id: "a", name: "computer", input: { action: "key", text: "Down" } },
+    { id: "b", name: "computer", input: { action: "cursor_position" } },
+    { id: "c", name: "computer", input: { action: "type", text: "x" } },
+  ]);
+  assert.deepEqual(results.map((r) => r.tool_use_id), ["a", "b", "c"]);
+  assert.ok(results.every((r) => !("toolset_name" in r)));
+  assert.equal(results[0].is_error, undefined);
+  assert.equal(results[1].is_error, true);
+  assert.match(results[2].content[0].text, /^Not executed/);
+});

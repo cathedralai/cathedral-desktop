@@ -341,6 +341,125 @@ def test_old_versions_keep_their_shape_and_results_have_no_toolset_name():
         assert bad["is_error"] is True and "toolset_name" not in bad
 
 
+class FailsOnBatchN(FakeDesktop):
+    """A desktop whose Nth batch call raises. Earlier batches succeed."""
+
+    def __init__(self, n: int) -> None:
+        super().__init__()
+        self.n = n
+        self.batches = 0
+
+    def batch(self, actions: list[dict[str, Any]], **kwargs: Any) -> ActionResult:
+        self.batches += 1
+        if self.batches == self.n:
+            self.calls.append(("batch", {"actions": actions, **kwargs}))
+            raise DesktopAPIError(500, "boom", "desktop exploded")
+        return super().batch(actions, **kwargs)
+
+
+def test_later_batch_failure_keeps_calls_that_already_ran():
+    desk = FailsOnBatchN(2)
+    results = AnthropicComputerAdapter(desk).handle_turn(
+        [_member("a", "key", text="Down", repeat=64), _member("b", "type", text="hi")]
+    )
+    assert [r["tool_use_id"] for r in results] == ["a", "b"]
+    assert all(r["toolset_name"] == "computer" for r in results)
+    assert "is_error" not in results[0]
+    assert results[0]["content"][0]["text"] == "OK"
+    assert results[1]["is_error"] is True
+    assert "sent before the failure" not in results[1]["content"][0]["text"]
+    assert [len(c[1]["actions"]) for c in desk.calls] == [64, 1]
+
+
+def test_later_batch_failure_marks_shared_batch_error_and_screenshot_not_executed():
+    desk = FailsOnBatchN(2)
+    results = AnthropicComputerAdapter(desk).handle_turn(
+        [
+            _member("a", "key", text="Down", repeat=64),
+            _member("b", "type", text="hi"),
+            _member("c", "left_click", coordinate=[5, 5]),
+            _member("d", "screenshot"),
+        ]
+    )
+    assert [r["tool_use_id"] for r in results] == ["a", "b", "c", "d"]
+    assert all(r["toolset_name"] == "computer" for r in results)
+    assert "is_error" not in results[0]
+    assert results[1]["is_error"] and results[2]["is_error"]
+    assert "Not executed" not in results[1]["content"][0]["text"]
+    assert "Not executed" not in results[2]["content"][0]["text"]
+    assert results[3]["is_error"] is True
+    assert results[3]["content"][0]["text"] == "Not executed: an earlier computer action in this turn failed."
+    assert [len(c[1]["actions"]) for c in desk.calls if c[0] == "batch"] == [64, 2]
+    assert not any(c[0] == "screenshot" for c in desk.calls)
+
+
+def test_split_key_repeat_failing_in_second_batch_says_how_far_it_got():
+    desk = FailsOnBatchN(2)
+    adapter = AnthropicComputerAdapter(desk)
+    turn = adapter.handle_turn([_member("a", "key", text="Down", repeat=100), _member("b", "screenshot")])
+    assert turn[0]["is_error"] is True
+    assert "64 of 100 key presses were sent before the failure." in turn[0]["content"][0]["text"]
+    assert turn[1]["content"][0]["text"].startswith("Not executed")
+
+    single = AnthropicComputerAdapter(FailsOnBatchN(2)).handle(_member("a", "key", text="Down", repeat=100))
+    assert single["is_error"] is True and single["toolset_name"] == "computer"
+    assert single["content"][0]["text"].endswith("64 of 100 key presses were sent before the failure.")
+
+    uncertain = AnthropicComputerAdapter(FailsOnBatchN(2))
+    uncertain.desktop.batch = lambda actions, **kw: (_ for _ in ()).throw(TimeoutError("late"))  # type: ignore[method-assign]
+    only_first = uncertain.handle_turn([_member("a", "key", text="Down", repeat=100), _member("b", "type", text="x")])
+    assert "outcome uncertain" in only_first[0]["content"][0]["text"]
+    assert "sent before the failure" not in only_first[0]["content"][0]["text"]
+
+
+def test_first_batch_failure_marks_later_call_not_executed():
+    desk = FailsOnBatchN(1)
+    results = AnthropicComputerAdapter(desk).handle_turn(
+        [_member("a", "key", text="Down", repeat=100), _member("b", "type", text="hi")]
+    )
+    assert results[0]["is_error"] is True
+    assert "sent before the failure" not in results[0]["content"][0]["text"]
+    assert results[1]["is_error"] is True
+    assert results[1]["content"][0]["text"] == "Not executed: an earlier computer action in this turn failed."
+    assert len(desk.calls) == 1
+
+
+def test_normal_turns_still_go_out_as_one_batch_in_every_version():
+    for version in ("computer_toolset_20260801", "computer_20250124", "computer_20251124"):
+        desk = FakeDesktop()
+        adapter = AnthropicComputerAdapter(desk, tool_version=version)
+        if version == "computer_toolset_20260801":
+            turn = [_member("a", "left_click", coordinate=[1, 1]), _member("b", "key", text="Tab", repeat=3), _member("c", "type", text="x")]
+        else:
+            turn = [
+                {"id": "a", "name": "computer", "input": {"action": "left_click", "coordinate": [1, 1]}},
+                {"id": "b", "name": "computer", "input": {"action": "key", "text": "Tab"}},
+                {"id": "c", "name": "computer", "input": {"action": "type", "text": "x"}},
+            ]
+        results = adapter.handle_turn(turn)
+        assert len(desk.calls) == 1
+        assert desk.calls[0][1]["include_screenshot"] is True
+        assert [r["tool_use_id"] for r in results] == ["a", "b", "c"]
+        assert ("toolset_name" in results[0]) == (version == "computer_toolset_20260801")
+
+
+def test_old_version_batch_failure_has_same_grouping_and_no_toolset_name():
+    desk = FailsOnBatchN(2)
+    adapter = AnthropicComputerAdapter(desk, tool_version="computer_20250124")
+    results = adapter.handle_turn(
+        [
+            {"id": "a", "name": "computer", "input": {"action": "key", "text": "Down"}},
+            {"id": "b", "name": "computer", "input": {"action": "cursor_position"}},
+            {"id": "c", "name": "computer", "input": {"action": "type", "text": "x"}},
+        ]
+    )
+    assert [r["tool_use_id"] for r in results] == ["a", "b", "c"]
+    assert all("toolset_name" not in r for r in results)
+    assert "is_error" not in results[0]
+    assert results[1]["is_error"] is True
+    assert results[2]["content"][0]["text"].startswith("Not executed")
+
+
 def test_examples_are_valid_python_and_concise():
     examples_dir = Path(__file__).resolve().parents[1] / "examples"
     claude_src = (examples_dir / "claude_10_lines.py").read_text(encoding="utf-8")
