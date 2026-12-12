@@ -148,45 +148,67 @@ const frame = (b) => { const h = new Uint8Array(4); new DataView(h.buffer).setUi
 export class SealedStream {
   /**
    * verify: { certs: {ark, ask, vcek?}, allowedMeasurements: [], allowAnyMeasurement?: false, minTcb?: {bl, tee, snp, ucode}, product, fetchVcek?: async (url) => Uint8Array, allowDev?: false,
-   *           checkAttestation?: async ({ staticKey, box, binding, bindingText, report, certs, attestation }) => void }
+   *           checkAttestation?: async ({ staticKey, box, binding, bindingText, report, certs, attestation, signal }) => void }
    * checkAttestation runs after every check above passed and before NK message 1; it throws to refuse the box
    * (a caller's own second verifier, or a check of a key the binding names beside sealed_stream).
-   * ticket: a string, or async ({ box, staticKey, binding, attestation }) => string, called after the box is
+   * ticket: a string, or async ({ box, staticKey, binding, attestation, signal }) => string, called after the box is
    * verified, so a ticket or grant that names the box's per-boot key (`box`, standard base64 as the binding
    * spells it) can be minted for the key the report vouches for. Only the initial unauthenticated HELLO
    * precedes verification; neither NK message 1 nor any ticket/grant reaches the box before both hooks return.
-   * signal: optional AbortSignal; aborting closes the pipe and prevents NK message 1 or further hook execution.
-   * The box's static key must be bound as sha256(static) in REPORT_DATA[32:64]; REPORT_DATA[0:32] is the
-   * TLS SPKI hash from AB#361 (checked only if verify.tlsSpki is given).
+   * signal: optional AbortSignal governing the opening handshake only (detached once open() settles); aborting
+   * closes the pipe once and prevents subsequent hook invocation, NK message 1 transmission, or resolving open().
+   * The box's static key and optional TLS SPKI hash are bound via REPORT_DATA = sha256(canonical(binding)) || zeros.
    */
   static async open({ pipe, target, ticket = '', verify, signal, onstatus = () => {} }) {
     const frames = new Frames();
+    let pipeClosed = false;
+    let opened = false;
+    const closePipeOnce = () => {
+      if (pipeClosed) return;
+      pipeClosed = true;
+      pipe.onbytes = null;
+      pipe.onclose = null;
+      try { pipe.close(); } catch {}
+    };
     const abortErr = () => (signal?.reason instanceof Error ? signal.reason : new Error(typeof signal?.reason === 'string' && signal.reason ? signal.reason : 'aborted'));
     const checkAborted = () => {
       if (!signal?.aborted) return;
       const e = abortErr();
       frames.fail(e);
-      try { pipe.close(); } catch {}
+      closePipeOnce();
       throw e;
     };
-    const raceAbort = (p) => {
-      if (!signal) return p;
-      if (signal.aborted) return Promise.reject(abortErr());
+    // Deferred thunk runner: checks signal before starting fn, rejects immediately on abort,
+    // and consumes late rejections/synchronous throws so cancellation never leaks unhandled rejections.
+    const runWithAbort = (fn) => {
+      checkAborted();
+      if (!signal) return Promise.resolve().then(fn);
       return new Promise((resolve, reject) => {
-        const onStop = () => reject(abortErr());
+        let settled = false;
+        const onStop = () => {
+          if (settled) return;
+          settled = true;
+          reject(abortErr());
+        };
         signal.addEventListener('abort', onStop, { once: true });
-        Promise.resolve(p).then(
-          (v) => { signal.removeEventListener('abort', onStop); resolve(v); },
-          (e) => { signal.removeEventListener('abort', onStop); reject(e); },
+        Promise.resolve().then(fn).then(
+          (v) => {
+            signal.removeEventListener('abort', onStop);
+            if (!settled) { settled = true; resolve(v); }
+          },
+          (e) => {
+            signal.removeEventListener('abort', onStop);
+            if (!settled) { settled = true; reject(e); }
+          },
         );
       });
     };
     const onAbort = () => {
       frames.fail(abortErr());
-      try { pipe.close(); } catch {}
+      closePipeOnce();
     };
     if (signal) {
-      if (signal.aborted) { try { pipe.close(); } catch {} throw abortErr(); }
+      if (signal.aborted) { closePipeOnce(); throw abortErr(); }
       signal.addEventListener('abort', onAbort, { once: true });
     }
     try {
@@ -208,9 +230,16 @@ export class SealedStream {
       } else {
         onstatus('verifying report');
         const rep = parseReport(report);
-        const certs = { ...(verify.certs || {}) };
-        for (const k of ['vcek', 'ask', 'ark']) if (!certs[k] && att.certs?.[k]) certs[k] = b64u.dec(att.certs[k]);
-        if (!certs.vcek && verify.fetchVcek) certs.vcek = await raceAbort(verify.fetchVcek(kdsVcekUrl(rep, verify.product)));
+        const certs = {};
+        for (const k of ['vcek', 'ask', 'ark']) {
+          if (verify.certs?.[k]) certs[k] = new Uint8Array(verify.certs[k]);
+          else if (att.certs?.[k]) certs[k] = b64u.dec(att.certs[k]);
+        }
+        if (!certs.vcek && verify.fetchVcek) {
+          const fetched = await runWithAbort(() => verify.fetchVcek(kdsVcekUrl(rep, verify.product)));
+          checkAborted();
+          if (fetched) certs.vcek = new Uint8Array(fetched);
+        }
         checkAborted();
         // REPORT_DATA = sha256(canonical(binding)) || zeros; the binding names the stream key and the TLS key.
         if (typeof att.binding !== 'string') throw new Error('box presented no key binding');
@@ -225,7 +254,9 @@ export class SealedStream {
         s.certs = certs;
         s.attestation = await verifySnp({ report, certs, product: verify.product, binding, allowedMeasurements: verify.allowedMeasurements || [], allowAnyMeasurement: verify.allowAnyMeasurement === true, minTcb: verify.minTcb });
         s.attestation.binding = bound;
+        checkAborted();
         onstatus(`attested ${s.attestation.measurement.slice(0, 12)}${s.attestation.testMode ? ' (any build accepted)' : ''}`);
+        checkAborted();
       }
       // Snapshot verified inputs and derive the handshake prologue before running caller hooks,
       // passing independent copies so callback mutation cannot alter handshake or stored state.
@@ -239,7 +270,7 @@ export class SealedStream {
       if (verify?.checkAttestation) {
         checkAborted();
         onstatus('checking attestation');
-        await raceAbort(verify.checkAttestation({
+        await runWithAbort(() => verify.checkAttestation({
           staticKey: verifiedRs.slice(),
           box,
           binding: snapBinding(),
@@ -247,15 +278,17 @@ export class SealedStream {
           report: verifiedReport ? verifiedReport.slice() : null,
           certs: snapCerts(),
           attestation: snapAttestation(),
+          signal: signal || null,
         }));
         checkAborted();
       }
       const ticketText = typeof ticket === 'function'
-        ? await raceAbort(ticket({
+        ? await runWithAbort(() => ticket({
             box,
             staticKey: verifiedRs.slice(),
             binding: snapBinding(),
             attestation: snapAttestation(),
+            signal: signal || null,
           }))
         : ticket;
       checkAborted();
@@ -268,12 +301,20 @@ export class SealedStream {
       checkAborted();
       if (!ready.ok) throw new Error(`box refused: ${ready.error}`);
       const { send, recv } = await hs.split();
+      checkAborted();
+      // Finalize ownership transfer before announcing open: signal governs open() only.
+      signal?.removeEventListener('abort', onAbort);
+      opened = true;
       s.send_ = send; s.recv_ = recv; s.target = target;
-      onstatus(`open ${target}`);
       s.loop();
+      onstatus(`open ${target}`);
       return s;
     } finally {
       signal?.removeEventListener('abort', onAbort);
+      if (!opened) {
+        frames.fail(new Error('open failed'));
+        closePipeOnce();
+      }
     }
   }
   constructor(pipe, frames) { this.pipe = pipe; this.frames = frames; this.onmessage = null; this.onclose = null; this.closed = false; this.sending = Promise.resolve(); this.pending = null; }

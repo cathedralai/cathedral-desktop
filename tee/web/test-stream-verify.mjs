@@ -16,6 +16,9 @@ const subtle = globalThis.crypto.subtle;
 let failures = 0;
 const check = (name, ok, detail = '') => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? '  ' + detail : ''}`); if (!ok) failures++; };
 
+let unhandledRejections = 0;
+process.on('unhandledRejection', (err) => { unhandledRejections++; console.error('UNHANDLED:', err); });
+
 const report = read('report.bin');
 const bindingText = td.decode(read('binding.json'));
 const staticKey = Uint8Array.from(atob(JSON.parse(bindingText).sealed_stream.x25519_public_b64), (c) => c.charCodeAt(0));
@@ -24,6 +27,7 @@ const measurement = Array.from(report.slice(0x90, 0xc0), (b) => b.toString(16).p
 const enc = (b) => btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const rawFrame = (body) => { const out = new Uint8Array(4 + body.length); new DataView(out.buffer).setUint32(0, body.length); out.set(body, 4); return out; };
 const frame = (obj) => rawFrame(te.encode(JSON.stringify(obj)));
+const decodeJsonFrame = (b) => { const n = new DataView(b.buffer, b.byteOffset).getUint32(0); return JSON.parse(td.decode(b.slice(4, 4 + n))); };
 const cat = (...parts) => {
   const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
   let o = 0;
@@ -74,8 +78,6 @@ async function noiseResponderHandle(staticPair, staticPub, reportBytes, framedMs
   return { payload: JSON.parse(td.decode(pt1)), msg2Frame: rawFrame(cat(eb, ct2)) };
 }
 
-// Resolves with { status } when the open reaches "attested", or { error } when it is refused. The fake box says
-// nothing after its first frame, so an open that got past verification is closed from the status callback.
 async function tryOpen(verify) {
   const pipe = { onbytes: null, onclose: null, close() { this.onclose?.(); }, ready: Promise.resolve(),
     send() { queueMicrotask(() => this.onbytes?.(frame({ static: enc(staticKey), report: enc(report), binding: bindingText }))); } };
@@ -109,25 +111,39 @@ check('a floor the report meets: reaches attested', !!r.status, JSON.stringify(r
 r = await tryOpen({ allowedMeasurements: ['ff'.repeat(48)], allowAnyMeasurement: true });
 check('a list that does not match is refused even with the waiver', /not an allowed fingerprint/.test(r.error || ''), JSON.stringify(r));
 
-// The two hooks a caller uses to add its own checks (checkAttestation) and to mint a ticket or grant for the
-// box's per-boot key (ticket as a function). Both run after the report verified and before NK message 1:
-// `sent` counts frames sent to the box, and HELLO is the only one before message 1.
-async function openWithHooks(verify, ticket, { signal } = {}) {
+// Live-observation harness: exposes live sent frames and closeCount so post-release assertions see real state.
+function makeHookPipe() {
   const sent = [];
-  let closed = false;
-  const pipe = { onbytes: null, onclose: null, close() { closed = true; this.onclose?.(); }, ready: Promise.resolve(),
-    send(b) { sent.push(b); if (sent.length === 1) queueMicrotask(() => this.onbytes?.(frame({ static: enc(staticKey), report: enc(report), binding: bindingText }))); else queueMicrotask(() => this.close()); } };
+  let closeCount = 0;
+  const pipe = {
+    onbytes: null, onclose: null, ready: Promise.resolve(),
+    close() { closeCount++; this.onclose?.(); },
+    send(b) {
+      sent.push(b);
+      if (sent.length === 1) queueMicrotask(() => this.onbytes?.(frame({ static: enc(staticKey), report: enc(report), binding: bindingText })));
+      else queueMicrotask(() => this.close());
+    },
+  };
+  return { pipe, sent, getCloseCount: () => closeCount };
+}
+
+async function openWithHooks(verify, ticket, { signal, onstatus } = {}) {
+  const h = makeHookPipe();
   try {
-    await SealedStream.open({ pipe, target: 'vnc', ticket, signal, verify: { certs, ...verify } });
-    return { sent: sent.length, closed };
-  } catch (e) { return { sent: sent.length, closed, error: e.message }; }
+    await SealedStream.open({ pipe: h.pipe, target: 'vnc', ticket, signal, onstatus, verify: { certs, ...verify } });
+    return { sent: h.sent, closeCount: h.getCloseCount(), pipe: h.pipe };
+  } catch (e) {
+    return { sent: h.sent, closeCount: h.getCloseCount(), pipe: h.pipe, error: e.message };
+  }
 }
 const boxB64 = JSON.parse(bindingText).sealed_stream.x25519_public_b64;
 
 let seen = null;
 r = await openWithHooks({ allowedMeasurements: [measurement], checkAttestation: async (a) => { seen = { ...a }; } }, '');
-check('checkAttestation sees the presented key, the binding and the certs', seen && seen.box === boxB64 && seen.staticKey.length === 32 && seen.binding?.sealed_stream?.x25519_public_b64 === boxB64 && seen.bindingText === bindingText && !!seen.certs?.vcek && seen.attestation?.ok === true, JSON.stringify({ box: seen?.box, r }));
-check('after checkAttestation passes, NK message 1 goes out', r.sent === 2, JSON.stringify(r));
+const helloObj = decodeJsonFrame(r.sent[0]);
+check('HELLO frame contains exact version payload {v:1}', Object.keys(helloObj).length === 1 && helloObj.v === 1, JSON.stringify(helloObj));
+check('checkAttestation sees the presented key, the binding and the certs', seen && seen.box === boxB64 && seen.staticKey.length === 32 && seen.binding?.sealed_stream?.x25519_public_b64 === boxB64 && seen.bindingText === bindingText && !!seen.certs?.vcek && seen.attestation?.ok === true, JSON.stringify({ box: seen?.box }));
+check('after checkAttestation passes, NK message 1 goes out', r.sent.length === 2, JSON.stringify({ sent: r.sent.length }));
 
 // Both hooks installed simultaneously: rejecting checkAttestation MUST prevent ticket from ever being called.
 let ticketCalls = 0;
@@ -135,20 +151,15 @@ r = await openWithHooks(
   { allowedMeasurements: [measurement], checkAttestation: async () => { throw new Error('owner key is not the expected one'); } },
   async () => { ticketCalls++; return 'should-never-be-minted'; },
 );
-check('checkAttestation that throws refuses before ticket issuance and before NK message 1', /owner key is not the expected one/.test(r.error || '') && ticketCalls === 0 && r.sent === 1, JSON.stringify({ ticketCalls, r }));
+check('checkAttestation that throws refuses before ticket issuance and before NK message 1', /owner key is not the expected one/.test(r.error || '') && ticketCalls === 0 && r.sent.length === 1 && r.closeCount === 1 && r.pipe.onbytes === null, JSON.stringify({ ticketCalls, sent: r.sent.length, closeCount: r.closeCount, error: r.error }));
 
-// Deferred-promise ordering: only HELLO (sent === 1) goes out while either checkAttestation or ticket is pending.
+// Deferred-promise ordering: only HELLO (sent.length === 1) goes out while either checkAttestation or ticket is pending.
 {
-  const sent = [];
-  const attEntered = defer();
-  const attGate = defer();
-  const ticketEntered = defer();
-  const ticketGate = defer();
+  const h = makeHookPipe();
+  const attEntered = defer(), attGate = defer(), ticketEntered = defer(), ticketGate = defer();
   let tCalls = 0;
-  const pipe = { onbytes: null, onclose: null, close() { this.onclose?.(); }, ready: Promise.resolve(),
-    send(b) { sent.push(b); if (sent.length === 1) queueMicrotask(() => this.onbytes?.(frame({ static: enc(staticKey), report: enc(report), binding: bindingText }))); else queueMicrotask(() => this.close()); } };
   const openP = SealedStream.open({
-    pipe, target: 'vnc',
+    pipe: h.pipe, target: 'vnc',
     verify: {
       certs, allowedMeasurements: [measurement],
       checkAttestation: async () => { attEntered.resolve(); await attGate.promise; },
@@ -156,24 +167,31 @@ check('checkAttestation that throws refuses before ticket issuance and before NK
     ticket: async (a) => { tCalls++; ticketEntered.resolve(); await ticketGate.promise; return 'minted-' + a.box; },
   }).catch((e) => ({ error: e.message }));
   await attEntered.promise;
-  check('while checkAttestation is pending, only HELLO has been sent and ticket has not run', sent.length === 1 && tCalls === 0, JSON.stringify({ sent: sent.length, tCalls }));
+  check('while checkAttestation is pending, only HELLO has been sent and ticket has not run', h.sent.length === 1 && tCalls === 0, JSON.stringify({ sent: h.sent.length, tCalls }));
   attGate.resolve();
   await ticketEntered.promise;
-  check('while ticket hook is pending, still only HELLO has been sent', sent.length === 1 && tCalls === 1, JSON.stringify({ sent: sent.length, tCalls }));
+  check('while ticket hook is pending, still only HELLO has been sent', h.sent.length === 1 && tCalls === 1, JSON.stringify({ sent: h.sent.length, tCalls }));
   ticketGate.resolve();
   await openP;
-  check('after both hooks resolve, NK message 1 is sent', sent.length === 2, JSON.stringify({ sent: sent.length }));
+  check('after both hooks resolve, NK message 1 is sent', h.sent.length === 2, JSON.stringify({ sent: h.sent.length }));
 }
 
 r = await openWithHooks({ allowedMeasurements: [measurement] }, async () => 42);
-check('a ticket function that returns no string is refused before message 1', /ticket must be a string/.test(r.error || '') && r.sent === 1, JSON.stringify(r));
+check('a ticket function that returns no string is refused before message 1', /ticket must be a string/.test(r.error || '') && r.sent.length === 1, JSON.stringify({ sent: r.sent.length, error: r.error }));
 
-let asked = null;
-r = await openWithHooks({ allowedMeasurements: ['ff'.repeat(48)] }, async (a) => { asked = a; return 'x'; });
-check('a box that fails verification is never asked for a ticket', asked === null && r.sent === 1 && /not an allowed fingerprint/.test(r.error || ''), JSON.stringify(r));
+r = await openWithHooks({ allowedMeasurements: [measurement] }, async () => { throw new Error('grant mint denied'); });
+check('a ticket function that rejects refuses before message 1', /grant mint denied/.test(r.error || '') && r.sent.length === 1, JSON.stringify({ sent: r.sent.length, error: r.error }));
+
+let attCallsOnBadFp = 0;
+let ticketCallsOnBadFp = 0;
+r = await openWithHooks(
+  { allowedMeasurements: ['ff'.repeat(48)], checkAttestation: async () => { attCallsOnBadFp++; } },
+  async () => { ticketCallsOnBadFp++; return 'x'; },
+);
+check('failed verification skips both checkAttestation and ticket before message 1', attCallsOnBadFp === 0 && ticketCallsOnBadFp === 0 && r.sent.length === 1 && /not an allowed fingerprint/.test(r.error || ''), JSON.stringify({ attCallsOnBadFp, ticketCallsOnBadFp, sent: r.sent.length, error: r.error }));
 
 // End-to-end Noise_NK responder: verifies exact decrypted target & minted ticket inside message 1,
-// AND verifies that mutating staticKey inside checkAttestation and ticket does not corrupt Handshake.create.
+// verifies callback mutation isolation, AND verifies returned stream state remains intact.
 {
   const staticPair = await subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']);
   const testPub = new Uint8Array(await subtle.exportKey('raw', staticPair.publicKey));
@@ -199,26 +217,23 @@ check('a box that fails verification is never asked for a ticket', asked === nul
     pipe, target: 'vnc',
     verify: {
       allowDev: true,
-      checkAttestation: async (a) => {
-        // Mutate the callback copy aggressively; handshake must still use the verified original key.
-        a.staticKey.fill(0);
-      },
+      checkAttestation: async (a) => { a.staticKey.fill(0); a.attestation.dev = false; },
     },
     ticket: async (a) => {
-      ticketSawIntactKey = equal(a.staticKey, testPub) && a.box === testBoxB64;
+      ticketSawIntactKey = equal(a.staticKey, testPub) && a.box === testBoxB64 && a.attestation.dev === true;
       a.staticKey.fill(0xff);
+      a.attestation.dev = false;
       return expectedTicket;
     },
   });
+  const intactSession = stream.attestation?.dev === true && stream.target === 'vnc' && !stream.closed;
   stream.close();
-  check('NK message 1 decrypts with exact minted ticket and target even after callback staticKey mutation',
-    ticketSawIntactKey && decodedMsg1?.target === 'vnc' && decodedMsg1?.ticket === expectedTicket,
-    JSON.stringify({ ticketSawIntactKey, decodedMsg1 }));
+  check('NK message 1 decrypts with exact minted ticket/target and session state stays intact after mutation',
+    ticketSawIntactKey && intactSession && decodedMsg1?.target === 'vnc' && decodedMsg1?.ticket === expectedTicket,
+    JSON.stringify({ ticketSawIntactKey, intactSession, decodedMsg1 }));
 }
 
 // Verified SNP report + binding + certs + staticKey immutability across callbacks:
-// Both hooks mutate every object/buffer they receive; we assert ticket sees intact copies AND
-// Noise Handshake.create mixes the original prologue (sha256(original report)) and original staticKey.
 {
   const origDigest = subtle.digest.bind(subtle);
   const digestInputs = [];
@@ -228,6 +243,7 @@ check('a box that fails verification is never asked for a ticket', asked === nul
   const expectedPrologueMix = cat(h0, te.encode('sealed-stream/v1'), expectedReportHash);
   const h1 = await sha256(expectedPrologueMix);
   const expectedRsMix = cat(h1, staticKey);
+  const vcekCopy = certs.vcek.slice();
   let ticketSawIntact = false;
   subtle.digest = async (alg, data) => {
     digestInputs.push(new Uint8Array(data instanceof ArrayBuffer ? data : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)));
@@ -259,47 +275,118 @@ check('a box that fails verification is never asked for a ticket', asked === nul
   }
   const sawOriginalPrologue = digestInputs.some((buf) => equal(buf, expectedPrologueMix));
   const sawOriginalRs = digestInputs.some((buf) => equal(buf, expectedRsMix));
-  check('verified report, staticKey, binding and attestation stay immutable across callback mutation',
-    ticketSawIntact && sawOriginalPrologue && sawOriginalRs && r.sent === 2,
-    JSON.stringify({ ticketSawIntact, sawOriginalPrologue, sawOriginalRs, r }));
+  const callerCertIntact = equal(certs.vcek, vcekCopy);
+  check('verified report, staticKey, certs, binding and attestation stay immutable across callback mutation',
+    ticketSawIntact && callerCertIntact && sawOriginalPrologue && sawOriginalRs && r.sent.length === 2,
+    JSON.stringify({ ticketSawIntact, callerCertIntact, sawOriginalPrologue, sawOriginalRs, sent: r.sent.length }));
 }
 
-// Cancellation via AbortSignal: aborting while checkAttestation or ticket is pending closes pipe and blocks msg 1.
+// Pre-aborted AbortSignal: nothing sent (not even HELLO), neither hook called, pipe closed once.
 {
   const ac = new AbortController();
-  const entered = defer();
-  const gate = defer();
+  ac.abort(new Error('pre-aborted'));
+  let attCalls = 0, tCalls = 0;
+  const h = makeHookPipe();
+  let err = null;
+  try {
+    await SealedStream.open({
+      pipe: h.pipe, target: 'vnc', signal: ac.signal,
+      verify: { certs, allowedMeasurements: [measurement], checkAttestation: async () => { attCalls++; } },
+      ticket: async () => { tCalls++; return 'never'; },
+    });
+  } catch (e) { err = e.message; }
+  check('pre-aborted signal sends nothing, skips all hooks, and closes pipe once',
+    /pre-aborted/.test(err || '') && h.sent.length === 0 && attCalls === 0 && tCalls === 0 && h.getCloseCount() === 1,
+    JSON.stringify({ err, sent: h.sent.length, attCalls, tCalls, closeCount: h.getCloseCount() }));
+}
+
+// Cancellation during fetchVcek: stops before checkAttestation, ticket, and NK message 1.
+{
+  const ac = new AbortController();
+  const entered = defer(), gate = defer(), done = defer();
+  let attCalls = 0, tCalls = 0;
+  const h = makeHookPipe();
+  const openP = SealedStream.open({
+    pipe: h.pipe, target: 'vnc', signal: ac.signal,
+    verify: {
+      certs: { ark: certs.ark, ask: certs.ask },
+      allowedMeasurements: [measurement],
+      fetchVcek: async () => { entered.resolve(); await gate.promise; done.resolve(); return certs.vcek; },
+      checkAttestation: async () => { attCalls++; },
+    },
+    ticket: async () => { tCalls++; return 'never'; },
+  }).catch((e) => ({ error: e.message }));
+  await entered.promise;
+  ac.abort(new Error('cancelled-in-fetch'));
+  const res = await openP;
+  gate.resolve();
+  await done.promise;
+  await new Promise((res2) => setTimeout(res2, 20));
+  check('aborting during fetchVcek skips attestation/ticket hooks and blocks NK message 1 after release',
+    /cancelled-in-fetch/.test(res.error || '') && attCalls === 0 && tCalls === 0 && h.sent.length === 1 && h.getCloseCount() === 1,
+    JSON.stringify({ res, attCalls, tCalls, liveSent: h.sent.length, closeCount: h.getCloseCount() }));
+}
+
+// Cancellation while checkAttestation is pending: check LIVE counters after releasing deferred continuation!
+{
+  const ac = new AbortController();
+  const entered = defer(), gate = defer(), done = defer();
   let tCalls = 0;
-  const openP = openWithHooks(
-    { allowedMeasurements: [measurement], checkAttestation: async () => { entered.resolve(); await gate.promise; } },
-    async () => { tCalls++; return 'never'; },
-    { signal: ac.signal },
-  );
+  const h = makeHookPipe();
+  const openP = SealedStream.open({
+    pipe: h.pipe, target: 'vnc', signal: ac.signal,
+    verify: { certs, allowedMeasurements: [measurement], checkAttestation: async () => { entered.resolve(); await gate.promise; done.resolve(); } },
+    ticket: async () => { tCalls++; return 'never'; },
+  }).catch((e) => ({ error: e.message }));
   await entered.promise;
   ac.abort(new Error('cancelled-in-attest'));
   const res = await openP;
   gate.resolve();
-  check('aborting during checkAttestation closes pipe, skips ticket, and blocks NK message 1',
-    /cancelled-in-attest/.test(res.error || '') && tCalls === 0 && res.sent === 1 && res.closed === true,
-    JSON.stringify({ tCalls, res }));
+  await done.promise;
+  await new Promise((res2) => setTimeout(res2, 20));
+  check('aborting during checkAttestation closes pipe once, skips ticket, and blocks NK message 1 even after release',
+    /cancelled-in-attest/.test(res.error || '') && tCalls === 0 && h.sent.length === 1 && h.getCloseCount() === 1,
+    JSON.stringify({ res, tCalls, liveSent: h.sent.length, closeCount: h.getCloseCount() }));
 }
+
+// Cancellation while ticket is pending (including late rejection): check LIVE counters after release!
 {
   const ac = new AbortController();
-  const entered = defer();
-  const gate = defer();
-  const openP = openWithHooks(
-    { allowedMeasurements: [measurement] },
-    async () => { entered.resolve(); await gate.promise; return 'late-ticket'; },
-    { signal: ac.signal },
-  );
+  const entered = defer(), gate = defer(), done = defer();
+  const h = makeHookPipe();
+  const openP = SealedStream.open({
+    pipe: h.pipe, target: 'vnc', signal: ac.signal,
+    verify: { certs, allowedMeasurements: [measurement] },
+    ticket: async () => { entered.resolve(); await gate.promise; done.resolve(); throw new Error('late-ticket-error'); },
+  }).catch((e) => ({ error: e.message }));
   await entered.promise;
   ac.abort(new Error('cancelled-in-ticket'));
   const res = await openP;
   gate.resolve();
+  await done.promise;
   await new Promise((res2) => setTimeout(res2, 20));
-  check('aborting during ticket closes pipe and prevents NK message 1 even if ticket later resolves',
-    /cancelled-in-ticket/.test(res.error || '') && res.sent === 1 && res.closed === true,
-    JSON.stringify(res));
+  check('aborting during ticket blocks NK message 1 after release and absorbs late rejection',
+    /cancelled-in-ticket/.test(res.error || '') && h.sent.length === 1 && h.getCloseCount() === 1 && unhandledRejections === 0,
+    JSON.stringify({ res, liveSent: h.sent.length, closeCount: h.getCloseCount(), unhandledRejections }));
+}
+
+// Reentrant cancellation from onstatus('attested ...') (when no checkAttestation is set): ticket MUST NOT start!
+{
+  const ac = new AbortController();
+  let tCalls = 0;
+  const h = makeHookPipe();
+  let err = null;
+  try {
+    await SealedStream.open({
+      pipe: h.pipe, target: 'vnc', signal: ac.signal,
+      verify: { certs, allowedMeasurements: [measurement] },
+      onstatus: (m) => { if (m.startsWith('attested')) ac.abort(new Error('reentrant-abort-before-ticket')); },
+      ticket: async () => { tCalls++; return 'should-not-start'; },
+    });
+  } catch (e) { err = e.message; }
+  check('reentrant abort before ticket prevents ticket callback from ever starting',
+    /reentrant-abort-before-ticket/.test(err || '') && tCalls === 0 && h.sent.length === 1 && h.getCloseCount() === 1,
+    JSON.stringify({ err, tCalls, liveSent: h.sent.length, closeCount: h.getCloseCount() }));
 }
 
 console.log(failures ? `${failures} failure(s)` : 'all checks passed');
