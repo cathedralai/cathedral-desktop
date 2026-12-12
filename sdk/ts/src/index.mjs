@@ -12,6 +12,7 @@ export {
   resolveCredentials,
   SDK_VERSION,
   USER_AGENT,
+  sleep,
   validateApiBase,
 } from "./client.mjs";
 export {

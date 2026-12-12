@@ -389,9 +389,11 @@ if __name__ == "__main__":
 
 
 class Desktop:
-    """Handle to a Cathedral AMD SEV-SNP sealed desktop room.
+    """One Linux desktop in a Cathedral confidential room (AMD SEV-SNP).
 
-    Prefer `with Desktop.create(...) as desktop:` so rooms are always deleted when finished.
+    Prefer `with Desktop.create(...) as desktop:` so the room is deleted when the block ends.
+    Mouse coordinates are desktop pixels. Pass `coordinate_space=(width, height)` to a call
+    when your point comes from a screenshot of another size.
     """
 
     def __init__(
@@ -419,6 +421,7 @@ class Desktop:
 
     @property
     def active_transport(self) -> str:
+        """The path in use: `native`, `exec`, or `auto` while the first call has not decided yet."""
         if self._native_available is True:
             return "native"
         if self._native_available is False:
@@ -916,6 +919,7 @@ class Desktop:
         )
 
     def move(self, x: int, y: int, **kwargs: Any) -> ActionResult:
+        """Move the pointer to a point, in desktop pixels."""
         return self.batch([{"type": "move", "x": int(x), "y": int(y)}], **kwargs)
 
     def click(
@@ -928,6 +932,11 @@ class Desktop:
         modifiers: list[str] | None = None,
         **kwargs: Any,
     ) -> ActionResult:
+        """Click at a point, or at the pointer when `x` and `y` are omitted.
+
+        `count` repeats the click. `modifiers` holds keys such as `ctrl` during the click.
+        Extra keyword arguments go to `batch()`, for example `coordinate_space`.
+        """
         action: dict[str, Any] = {"type": "click", "button": button, "count": count}
         if x is not None and y is not None:
             action["x"], action["y"] = int(x), int(y)
@@ -936,26 +945,31 @@ class Desktop:
         return self.batch([action], **kwargs)
 
     def double_click(self, x: int | None = None, y: int | None = None, **kwargs: Any) -> ActionResult:
+        """Double click with the left button."""
         action: dict[str, Any] = {"type": "double_click", "button": "left"}
         if x is not None and y is not None:
             action["x"], action["y"] = int(x), int(y)
         return self.batch([action], **kwargs)
 
     def triple_click(self, x: int | None = None, y: int | None = None, **kwargs: Any) -> ActionResult:
+        """Triple click with the left button."""
         action: dict[str, Any] = {"type": "triple_click", "button": "left"}
         if x is not None and y is not None:
             action["x"], action["y"] = int(x), int(y)
         return self.batch([action], **kwargs)
 
     def right_click(self, x: int | None = None, y: int | None = None, **kwargs: Any) -> ActionResult:
+        """Click with the right button."""
         return self.click(x, y, button="right", **kwargs)
 
     def middle_click(self, x: int | None = None, y: int | None = None, **kwargs: Any) -> ActionResult:
+        """Click with the middle button."""
         return self.click(x, y, button="middle", **kwargs)
 
     def mouse_down(
         self, x: int | None = None, y: int | None = None, *, button: MouseButton = "left", **kwargs: Any
     ) -> ActionResult:
+        """Press a mouse button and keep it down."""
         action: dict[str, Any] = {"type": "mouse_down", "button": button}
         if x is not None and y is not None:
             action["x"], action["y"] = int(x), int(y)
@@ -964,6 +978,7 @@ class Desktop:
     def mouse_up(
         self, x: int | None = None, y: int | None = None, *, button: MouseButton = "left", **kwargs: Any
     ) -> ActionResult:
+        """Release a mouse button."""
         action: dict[str, Any] = {"type": "mouse_up", "button": button}
         if x is not None and y is not None:
             action["x"], action["y"] = int(x), int(y)
@@ -980,6 +995,7 @@ class Desktop:
         button: MouseButton = "left",
         **kwargs: Any,
     ) -> ActionResult:
+        """Press at the start point, move, and release at (`x`, `y`). `path` drags along several points."""
         action: dict[str, Any] = {"type": "drag", "button": button}
         if path is not None:
             action["path"] = [[int(px), int(py)] for px, py in path]
@@ -992,9 +1008,11 @@ class Desktop:
         return self.batch([action], **kwargs)
 
     def type(self, text: str, *, delay_ms: int = 12, **kwargs: Any) -> ActionResult:
+        """Type text. `delay_ms` is the pause between keys."""
         return self.batch([{"type": "type", "text": text, "delay_ms": delay_ms}], **kwargs)
 
     def key(self, key: str | None = None, *, keys: list[str] | None = None, **kwargs: Any) -> ActionResult:
+        """Press one key or a combination such as `ctrl+l`. `keys` names the keys of one combination as a list."""
         action: dict[str, Any] = {"type": "key"}
         if keys is not None:
             action["keys"] = list(keys)
@@ -1005,6 +1023,7 @@ class Desktop:
         return self.batch([action], **kwargs)
 
     def hold_key(self, key: str, duration_ms: int, **kwargs: Any) -> ActionResult:
+        """Hold a key down for `duration_ms` milliseconds, then release it."""
         return self.batch([{"type": "hold_key", "key": key, "duration_ms": int(duration_ms)}], **kwargs)
 
     def scroll(
@@ -1018,6 +1037,7 @@ class Desktop:
         delta_y: int | None = None,
         **kwargs: Any,
     ) -> ActionResult:
+        """Scroll at a point by wheel steps (`direction`, `amount`), or by `delta_x` and `delta_y`."""
         action: dict[str, Any] = {"type": "scroll"}
         if x is not None and y is not None:
             action["x"], action["y"] = int(x), int(y)
@@ -1032,6 +1052,7 @@ class Desktop:
         return self.batch([action], **kwargs)
 
     def wait(self, duration_ms: int = 1000, **kwargs: Any) -> ActionResult:
+        """Wait inside the desktop for `duration_ms` milliseconds."""
         return self.batch([{"type": "wait", "duration_ms": int(duration_ms)}], **kwargs)
 
     def run(
