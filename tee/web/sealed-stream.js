@@ -162,6 +162,10 @@ export class SealedStream {
   static async open({ pipe, target, ticket = '', verify, signal, onstatus = () => {} }) {
     const privateAbort = new AbortController();
     const privateSignal = privateAbort.signal;
+    // Msg2-only abort controller: aborts on caller signal or fatal framing errors, NOT ordinary peer close,
+    // so an authenticated guest refusal in msg 2 is preserved even if the peer closes immediately after sending it.
+    const msg2Abort = new AbortController();
+    const msg2Signal = msg2Abort.signal;
     const hookAbort = new AbortController();
     const hookSignal = hookAbort.signal;
     let externalWatch = null;
@@ -201,12 +205,13 @@ export class SealedStream {
       if (fromTransport) transportClosed = true;
       const reason = toErr(err, fromTransport ? 'pipe closed' : 'aborted');
       if (!privateSignal.aborted) privateAbort.abort(reason);
+      if (!fromTransport && !msg2Signal.aborted) msg2Abort.abort(reason);
       if (!hookSignal.aborted) hookAbort.abort(reason);
       frames?.fail(reason);
       cleanupFailedOpen();
     };
     frames = new Frames((err) => {
-      if (!opened) terminateOpen(err);
+      if (!opened && !privateSignal.aborted) terminateOpen(err);
     });
     const checkOpenAlive = () => {
       if (signal?.aborted && !privateSignal.aborted) terminateOpen(toErr(signal.reason, 'aborted'));
@@ -219,32 +224,42 @@ export class SealedStream {
     };
     // Unified bounded opening-scoped runner: terminates immediately on caller signal, transport closure,
     // or fatal framing error; rechecks checkOpenAlive() inside the queued continuation and absorbs late rejections.
-    const runWithOpenAbort = (fn) => {
-      checkOpenAlive();
+    const runWithSignal = (sig, checkFn, fn) => {
+      checkFn();
       return new Promise((resolve, reject) => {
         let settled = false;
         const onStop = () => {
           if (settled) return;
           settled = true;
-          reject(abortErr());
+          reject(toErr(sig.reason, 'aborted'));
         };
-        privateSignal.addEventListener('abort', onStop, { once: true });
+        sig.addEventListener('abort', onStop, { once: true });
         Promise.resolve()
           .then(() => {
-            checkOpenAlive();
+            checkFn();
             return fn();
           })
           .then(
             (v) => {
-              privateSignal.removeEventListener('abort', onStop);
+              sig.removeEventListener('abort', onStop);
               if (!settled) { settled = true; resolve(v); }
             },
             (e) => {
-              privateSignal.removeEventListener('abort', onStop);
+              sig.removeEventListener('abort', onStop);
               if (!settled) { settled = true; reject(e); }
             },
           );
       });
+    };
+    const runWithOpenAbort = (fn) => runWithSignal(privateSignal, checkOpenAlive, fn);
+    const checkMsg2Alive = () => {
+      if (signal?.aborted && !privateSignal.aborted) terminateOpen(toErr(signal.reason, 'aborted'));
+      if (msg2Signal.aborted) {
+        const e = toErr(msg2Signal.reason, 'aborted');
+        frames.fail(e);
+        cleanupFailedOpen();
+        throw e;
+      }
     };
     const onExternalAbort = () => terminateOpen(toErr(signal?.reason, 'aborted'));
     try {
@@ -349,10 +364,11 @@ export class SealedStream {
       checkOpenAlive();
       pipe.send(frame(msg1));
       const msg2 = await frames.next();
-      if (signal?.aborted) checkOpenAlive();
-      const ready = JSON.parse(td.decode(await hs.readMessage2(msg2)));
+      checkMsg2Alive();
+      const readyBytes = await runWithSignal(msg2Signal, checkMsg2Alive, () => hs.readMessage2(msg2));
       // Preserve an authenticated guest refusal even if the peer closes the socket immediately after msg 2.
-      if (signal?.aborted) checkOpenAlive();
+      checkMsg2Alive();
+      const ready = JSON.parse(td.decode(readyBytes));
       if (!ready.ok) throw new Error(`box refused: ${ready.error}`);
       checkOpenAlive();
       const { send, recv } = await runWithOpenAbort(() => hs.split());

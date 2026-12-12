@@ -728,10 +728,73 @@ async function makeResponderPipe() {
   const allLiveOnEntry = signalsSeen.fetch?.sig instanceof AbortSignal && !signalsSeen.fetch.wasAborted
     && signalsSeen.attest?.sig instanceof AbortSignal && !signalsSeen.attest.wasAborted
     && signalsSeen.ticket?.sig instanceof AbortSignal && !signalsSeen.ticket.wasAborted;
-  const allAbortedWithReason = signalsSeen.ticket.sig.aborted && signalsSeen.ticket.sig.reason === reason;
+  const allAbortedWithReason = [signalsSeen.fetch.sig, signalsSeen.attest.sig, signalsSeen.ticket.sig].every((sig) => sig.aborted && sig.reason === reason);
   check('cooperative hookSignal is delivered live to all three hooks and aborts with caller reason',
     allLiveOnEntry && allAbortedWithReason,
     JSON.stringify({ allLiveOnEntry, allAbortedWithReason, reasonMsg: signalsSeen.ticket?.sig?.reason?.message }));
+}
+
+// B1a: Cancellation during unresolved readMessage2 settles open() boundedly, prevents session, and absorbs late rejection!
+{
+  const ac = new AbortController();
+  const h = await makeResponderPipe();
+  const decEntered = defer(), decGate = defer();
+  const origDecrypt = subtle.decrypt.bind(subtle);
+  let decCalls = 0;
+  subtle.decrypt = async (...args) => {
+    if (++decCalls === 2) {
+      decEntered.resolve();
+      await decGate.promise;
+      throw new Error('late-msg2-decrypt-failure');
+    }
+    return origDecrypt(...args);
+  };
+  const openP = SealedStream.open({
+    pipe: h.pipe, target: 'vnc', signal: ac.signal, verify: { allowDev: true },
+  }).then(() => ({ ok: true })).catch((e) => ({ error: e.message }));
+  let res;
+  try {
+    await decEntered.promise;
+    ac.abort(new Error('abort-during-readMessage2'));
+    // Must settle immediately BEFORE decGate resolves!
+    res = await openP;
+  } finally {
+    decGate.resolve();
+    subtle.decrypt = origDecrypt;
+  }
+  await new Promise((r2) => setTimeout(r2, 20));
+  check('aborting while readMessage2 is unresolved settles open immediately without unhandled rejection',
+    /abort-during-readMessage2/.test(res?.error || '') && !res?.ok && h.getCloseCount() === 1 && unhandledRejections === 0,
+    JSON.stringify({ res, closeCount: h.getCloseCount(), unhandledRejections }));
+}
+
+// B1b: Authenticated guest refusal {ok:false} in msg 2 followed immediately by pipe.onclose() preserves refusal error!
+{
+  const staticPair = await subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']);
+  const testPub = new Uint8Array(await subtle.exportKey('raw', staticPair.publicKey));
+  let sentCount = 0;
+  const pipe = {
+    onbytes: null, onclose: null, ready: Promise.resolve(),
+    close() { this.onclose?.(); },
+    send(b) {
+      sentCount++;
+      if (sentCount === 1) queueMicrotask(() => this.onbytes?.(frame({ static: enc(testPub) })));
+      else if (sentCount === 2) {
+        noiseResponderHandle(staticPair, testPub, null, b, { ok: false, error: 'grant refused by guest' })
+          .then(({ msg2Frame }) => {
+            this.onbytes?.(msg2Frame);
+            this.onclose?.(); // Immediate peer close right after sending refusal msg 2!
+          });
+      }
+    },
+  };
+  let err = null;
+  try {
+    await SealedStream.open({ pipe, target: 'vnc', verify: { allowDev: true } });
+  } catch (e) { err = e.message; }
+  check('authenticated guest refusal in msg 2 is preserved even when peer closes immediately',
+    /box refused: grant refused by guest/.test(err || ''),
+    JSON.stringify({ err }));
 }
 
 await new Promise((r2) => setTimeout(r2, 20));
