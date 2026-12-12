@@ -797,6 +797,79 @@ async function makeResponderPipe() {
     JSON.stringify({ err }));
 }
 
+
+// B1c: Successful late completion of readMessage2 after caller abort cannot establish a session!
+{
+  const ac = new AbortController();
+  const h = await makeResponderPipe();
+  const decEntered = defer(), decGate = defer();
+  const origDecrypt = subtle.decrypt.bind(subtle);
+  const statuses = [];
+  let decCalls = 0;
+  subtle.decrypt = async (...args) => {
+    if (++decCalls === 2) {
+      decEntered.resolve();
+      await decGate.promise;
+      return origDecrypt(...args);
+    }
+    return origDecrypt(...args);
+  };
+  const openP = SealedStream.open({
+    pipe: h.pipe, target: 'vnc', signal: ac.signal, verify: { allowDev: true },
+    onstatus: (st) => statuses.push(st),
+  }).then(() => ({ ok: true })).catch((e) => ({ error: e.message }));
+  let res;
+  try {
+    await decEntered.promise;
+    ac.abort(new Error('abort-before-late-success'));
+    res = await openP;
+    decGate.resolve();
+    await new Promise((r2) => setTimeout(r2, 20));
+  } finally {
+    decGate.resolve();
+    subtle.decrypt = origDecrypt;
+  }
+  const sawOpenStatus = statuses.some((st) => st.startsWith('open '));
+  check('successful late completion of readMessage2 after abort cannot establish a session',
+    /abort-before-late-success/.test(res?.error || '') && !res?.ok && !sawOpenStatus && h.getCloseCount() === 1 && unhandledRejections === 0,
+    JSON.stringify({ res, sawOpenStatus, closeCount: h.getCloseCount(), unhandledRejections }));
+}
+
+// B1d: Fatal framing error during unresolved readMessage2 interrupts open() immediately!
+{
+  const h = await makeResponderPipe();
+  const decEntered = defer(), decGate = defer();
+  const origDecrypt = subtle.decrypt.bind(subtle);
+  let decCalls = 0;
+  subtle.decrypt = async (...args) => {
+    if (++decCalls === 2) {
+      decEntered.resolve();
+      await decGate.promise;
+      return origDecrypt(...args);
+    }
+    return origDecrypt(...args);
+  };
+  const openP = SealedStream.open({
+    pipe: h.pipe, target: 'vnc', verify: { allowDev: true },
+  }).then(() => ({ ok: true })).catch((e) => ({ error: e.message }));
+  let res;
+  try {
+    await decEntered.promise;
+    const huge = new Uint8Array(4);
+    new DataView(huge.buffer).setUint32(0, 0x02000000);
+    h.pipe.onbytes?.(huge);
+    res = await openP;
+    decGate.resolve();
+    await new Promise((r2) => setTimeout(r2, 20));
+  } finally {
+    decGate.resolve();
+    subtle.decrypt = origDecrypt;
+  }
+  check('fatal framing error during unresolved readMessage2 settles open immediately',
+    /frame too large/.test(res?.error || '') && !res?.ok && h.getCloseCount() === 1 && unhandledRejections === 0,
+    JSON.stringify({ res, closeCount: h.getCloseCount(), unhandledRejections }));
+}
+
 await new Promise((r2) => setTimeout(r2, 20));
 check('zero unhandled promise rejections across entire suite', unhandledRejections === 0, JSON.stringify({ unhandledRejections }));
 
