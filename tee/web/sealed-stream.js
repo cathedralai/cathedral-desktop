@@ -161,14 +161,20 @@ export class SealedStream {
    */
   static async open({ pipe, target, ticket = '', verify, signal, onstatus = () => {} }) {
     const frames = new Frames();
-    const openAbort = new AbortController();
-    const openSignal = openAbort.signal;
+    // Private cancellation state (never exposed to hooks) + separate cooperative signal handed to hooks.
+    const privateAbort = new AbortController();
+    const privateSignal = privateAbort.signal;
+    const hookAbort = new AbortController();
+    const hookSignal = hookAbort.signal;
+    // Observe caller cancellation via a private dependent AbortSignal.any([signal]) so an earlier
+    // listener calling stopImmediatePropagation() on the caller's signal cannot block our listener.
+    const externalWatch = signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal]) : signal;
     let transportClosed = false;
     let handlersDetached = false;
     let closeRequested = false;
     let opened = false;
     const toErr = (r, fallback) => (r instanceof Error ? r : new Error(typeof r === 'string' && r ? r : fallback));
-    const abortErr = () => toErr(openSignal.reason, 'aborted');
+    const abortErr = () => toErr(privateSignal.reason, 'aborted');
     const detachHandlers = () => {
       if (handlersDetached) return;
       handlersDetached = true;
@@ -185,20 +191,21 @@ export class SealedStream {
     const terminateOpen = (err, { fromTransport = false } = {}) => {
       if (fromTransport) transportClosed = true;
       const reason = toErr(err, fromTransport ? 'pipe closed' : 'aborted');
-      if (!openSignal.aborted) openAbort.abort(reason);
+      if (!privateSignal.aborted) privateAbort.abort(reason);
+      if (!hookSignal.aborted) hookAbort.abort(reason);
       frames.fail(reason);
       cleanupFailedOpen();
     };
     const checkOpenAlive = () => {
-      if (signal?.aborted && !openSignal.aborted) terminateOpen(toErr(signal.reason, 'aborted'));
-      if (!openSignal.aborted) return;
+      if (signal?.aborted && !privateSignal.aborted) terminateOpen(toErr(signal.reason, 'aborted'));
+      if (!privateSignal.aborted) return;
       const e = abortErr();
       frames.fail(e);
       cleanupFailedOpen();
       throw e;
     };
-    // Unified opening-scoped runner: terminates on EITHER caller signal OR transport pipe closure,
-    // rechecks openSignal inside the queued continuation before invoking fn, and consumes late rejections.
+    // Unified opening-scoped runner: listens only on privateSignal (immune to hook stopImmediatePropagation),
+    // rechecks checkOpenAlive() inside the queued continuation before invoking fn, and consumes late rejections.
     const runWithOpenAbort = (fn) => {
       checkOpenAlive();
       return new Promise((resolve, reject) => {
@@ -208,32 +215,32 @@ export class SealedStream {
           settled = true;
           reject(abortErr());
         };
-        openSignal.addEventListener('abort', onStop, { once: true });
+        privateSignal.addEventListener('abort', onStop, { once: true });
         Promise.resolve()
           .then(() => {
-            if (openSignal.aborted) throw abortErr();
+            checkOpenAlive();
             return fn();
           })
           .then(
             (v) => {
-              openSignal.removeEventListener('abort', onStop);
+              privateSignal.removeEventListener('abort', onStop);
               if (!settled) { settled = true; resolve(v); }
             },
             (e) => {
-              openSignal.removeEventListener('abort', onStop);
+              privateSignal.removeEventListener('abort', onStop);
               if (!settled) { settled = true; reject(e); }
             },
           );
       });
     };
     const onExternalAbort = () => terminateOpen(toErr(signal?.reason, 'aborted'));
-    if (signal) {
-      if (signal.aborted) {
-        const e = toErr(signal.reason, 'aborted');
+    if (externalWatch) {
+      if (signal?.aborted || externalWatch.aborted) {
+        const e = toErr(signal?.reason ?? externalWatch.reason, 'aborted');
         terminateOpen(e);
         throw e;
       }
-      signal.addEventListener('abort', onExternalAbort, { once: true });
+      externalWatch.addEventListener('abort', onExternalAbort, { once: true });
     }
     try {
       pipe.onbytes = (b) => frames.push(b);
@@ -263,7 +270,7 @@ export class SealedStream {
           else if (att.certs?.[k]) certs[k] = b64u.dec(att.certs[k]);
         }
         if (!certs.vcek && verify.fetchVcek) {
-          const fetched = await runWithOpenAbort(() => verify.fetchVcek(kdsVcekUrl(rep, verify.product), { signal: openSignal }));
+          const fetched = await runWithOpenAbort(() => verify.fetchVcek(kdsVcekUrl(rep, verify.product), { signal: hookSignal }));
           checkOpenAlive();
           if (fetched) certs.vcek = new Uint8Array(fetched);
         }
@@ -305,7 +312,7 @@ export class SealedStream {
           report: verifiedReport ? verifiedReport.slice() : null,
           certs: snapCerts(),
           attestation: snapAttestation(),
-          signal: openSignal,
+          signal: hookSignal,
         }));
         checkOpenAlive();
       }
@@ -315,7 +322,7 @@ export class SealedStream {
             staticKey: verifiedRs.slice(),
             binding: snapBinding(),
             attestation: snapAttestation(),
-            signal: openSignal,
+            signal: hookSignal,
           }))
         : ticket;
       checkOpenAlive();
@@ -333,13 +340,13 @@ export class SealedStream {
       onstatus(`open ${target}`);
       checkOpenAlive();
       // Transfer ownership atomically to the returned stream: opening-scoped signal and onclose terminate here.
-      signal?.removeEventListener('abort', onExternalAbort);
+      externalWatch?.removeEventListener('abort', onExternalAbort);
       pipe.onclose = () => frames.fail(new Error('pipe closed'));
       opened = true;
       s.loop();
       return s;
     } finally {
-      signal?.removeEventListener('abort', onExternalAbort);
+      externalWatch?.removeEventListener('abort', onExternalAbort);
       if (!opened) {
         frames.fail(new Error('open failed'));
         cleanupFailedOpen();

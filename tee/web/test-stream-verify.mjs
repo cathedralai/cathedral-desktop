@@ -559,5 +559,87 @@ async function makeResponderPipe() {
     JSON.stringify({ res, liveSent: sent.length, closeCalls }));
 }
 
+// B1a: Earlier listener calling stopImmediatePropagation() on caller signal cannot suppress cancellation.
+{
+  const ac = new AbortController();
+  ac.signal.addEventListener('abort', (e) => e.stopImmediatePropagation());
+  const entered = defer(), gate = defer(), done = defer();
+  let tCalls = 0;
+  const h = makeHookPipe();
+  const openP = SealedStream.open({
+    pipe: h.pipe, target: 'vnc', signal: ac.signal,
+    verify: { certs, allowedMeasurements: [measurement], checkAttestation: async () => { entered.resolve(); await gate.promise; done.resolve(); } },
+    ticket: async () => { tCalls++; return 'never'; },
+  }).catch((e) => ({ error: e.message }));
+  await entered.promise;
+  ac.abort(new Error('suppressed-caller-abort'));
+  const res = await openP;
+  gate.resolve();
+  await done.promise;
+  await new Promise((r2) => setTimeout(r2, 20));
+  check('stopImmediatePropagation on caller signal still cancels open, skips ticket, and blocks msg 1',
+    /suppressed-caller-abort/.test(res.error || '') && tCalls === 0 && h.sent.length === 1 && h.getCloseCount() === 1,
+    JSON.stringify({ res, tCalls, liveSent: h.sent.length, closeCount: h.getCloseCount() }));
+}
+
+// B1b: Hook calling stopImmediatePropagation() on its cooperative hookSignal cannot block open() settlement.
+{
+  const entered = defer(), neverResolves = defer();
+  let closeCalls = 0;
+  const sent = [];
+  const pipe = {
+    onbytes: null, onclose: null, ready: Promise.resolve(),
+    close() { closeCalls++; this.onclose?.(); },
+    send(b) { sent.push(b); if (sent.length === 1) queueMicrotask(() => this.onbytes?.(frame({ static: enc(staticKey), report: enc(report), binding: bindingText }))); },
+  };
+  const openP = SealedStream.open({
+    pipe, target: 'vnc',
+    verify: {
+      certs, allowedMeasurements: [measurement],
+      checkAttestation: async ({ signal: hookSig }) => {
+        hookSig?.addEventListener('abort', (e) => e.stopImmediatePropagation());
+      },
+    },
+    ticket: async () => { entered.resolve(); return neverResolves.promise; },
+  }).catch((e) => ({ error: e.message }));
+  await entered.promise;
+  pipe.onclose?.();
+  const res = await openP;
+  check('stopImmediatePropagation on hook signal cannot prevent private settlement on transport close',
+    /pipe closed/.test(res.error || '') && sent.length === 1 && closeCalls === 0,
+    JSON.stringify({ res, liveSent: sent.length, closeCalls }));
+}
+
+// B2: Abort firing AFTER ticket resolves and DURING Handshake/writeMessage1 prevents NK message 1 transmission!
+{
+  const ac = new AbortController();
+  const h = makeHookPipe();
+  const origGen = subtle.generateKey.bind(subtle);
+  let abortedDuringMsg1 = false;
+  subtle.generateKey = async (...args) => {
+    const res = await origGen(...args);
+    if (!abortedDuringMsg1) {
+      abortedDuringMsg1 = true;
+      ac.abort(new Error('abort-during-writeMessage1'));
+    }
+    return res;
+  };
+  let err = null;
+  try {
+    await SealedStream.open({
+      pipe: h.pipe, target: 'vnc', signal: ac.signal,
+      verify: { certs, allowedMeasurements: [measurement] },
+      ticket: async (a) => 'grant-for-' + a.box,
+    });
+  } catch (e) {
+    err = e.message;
+  } finally {
+    subtle.generateKey = origGen;
+  }
+  check('aborting after ticket resolves during writeMessage1 blocks NK message 1 transmission',
+    abortedDuringMsg1 && /abort-during-writeMessage1/.test(err || '') && h.sent.length === 1 && h.getCloseCount() === 1,
+    JSON.stringify({ abortedDuringMsg1, err, liveSent: h.sent.length, closeCount: h.getCloseCount() }));
+}
+
 console.log(failures ? `${failures} failure(s)` : 'all checks passed');
 process.exit(failures ? 1 : 0);
